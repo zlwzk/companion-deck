@@ -5,6 +5,8 @@
 - 直接写入 UTF-8 命令文本，例如 "DoTogglePause()"
 - 读取响应：以 "R-200" 等 HTTP 风格状态码开头，或返回 XML / 数字 / 状态文本
 
+长连接复用：官方实现保持单条管道句柄持续复用；每条命令重连容易在高频调用时
+被服务端节流，出现整批响应丢失。本模块同样缓存句柄，出错后断线重连。
 使用 ctypes 实现，零第三方依赖。
 """
 
@@ -17,8 +19,9 @@ import time
 
 PIPE_NAME = r"\\.\pipe\sp_remote_control"
 
-# 串行化对命名管道的访问：轮询与点播并发时避免命令/响应交叉错乱
+# 串行化对命名管道的访问：轮询与点播并发时命令/响应不再交叉错乱
 _PIPE_LOCK = threading.Lock()
+_handle: wt.HANDLE | None = None
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -54,10 +57,28 @@ def _connect():
     return handle
 
 
+def _close() -> None:
+    global _handle
+    if _handle is not None:
+        _k32.CloseHandle(_handle)
+        _handle = None
+
+
+def _get_handle():
+    """复用长连接；句柄失效时重新建立。"""
+    global _handle
+    if _handle is None:
+        _handle = _connect()
+    return _handle
+
+
 def _read_response(handle, timeout: float = 2.0) -> str | None:
-    """用 PeekNamedPipe 轮询等待数据，避免阻塞式 ReadFile 卡死。"""
+    """收齐管道响应：PeekNamedPipe 分块读取，空闲一小段时间后判定消息结束。"""
+    chunks: list[bytes] = []
     available = wt.DWORD(0)
     deadline = time.monotonic() + timeout
+    last_data = 0.0
+    settled = 0.06  # 距上一字节到达的静默间隔，超过即视为消息结束
     while time.monotonic() < deadline:
         ok = _k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)
         if ok and available.value > 0:
@@ -66,23 +87,39 @@ def _read_response(handle, timeout: float = 2.0) -> str | None:
             read = wt.DWORD(0)
             if not _k32.ReadFile(handle, buf, size, ctypes.byref(read), None):
                 return None
-            return buf.raw[: read.value].decode("utf-8", errors="replace")
-        time.sleep(0.02)
-    return None  # 超时
+            if read.value:
+                chunks.append(buf.raw[: read.value])
+                last_data = time.monotonic()
+        elif chunks and time.monotonic() - last_data >= settled:
+            break
+        else:
+            time.sleep(0.01)
+    if not chunks:
+        return None  # 超时
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _send_once(command: str, timeout: float) -> str | None:
+    handle = _get_handle()
+    if handle is None:
+        return None
+    payload = command.encode("utf-8")
+    written = wt.DWORD(0)
+    if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None):
+        _close()
+        return None
+    response = _read_response(handle, timeout)
+    if response is None:
+        # 读取失败视为连接失效，下次重建
+        _close()
+    return response
 
 
 def send(command: str, timeout: float = 2.0) -> str | None:
     """发送一条命令并返回响应文本；无法连接（Soundpad 未运行）时返回 None。"""
     with _PIPE_LOCK:
-        handle = _connect()
-        if handle is None:
-            return None
-
-        try:
-            payload = command.encode("utf-8")
-            written = wt.DWORD(0)
-            if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None):
-                return None
-            return _read_response(handle, timeout)
-        finally:
-            _k32.CloseHandle(handle)
+        response = _send_once(command, timeout)
+        if response is None:
+            # 断线后用全新连接重试一次，消除偶发重连抖动
+            response = _send_once(command, timeout)
+        return response
