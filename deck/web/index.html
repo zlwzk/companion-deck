@@ -53,11 +53,19 @@
       </section>
 
       <section id="volumeCard" class="card volume hidden">
-        <button id="btnMute" class="t-btn small" data-action="toggle_mute" title="静音">🔇</button>
-        <button id="btnVolDown" class="t-btn small" data-action="volume_down" title="音量-">−</button>
-        <input id="volumeSlider" class="slider" type="range" min="0" max="100" value="50">
-        <span id="volumeLabel" class="volume-label">--</span>
-        <button id="btnVolUp" class="t-btn small" data-action="volume_up" title="音量+">+</button>
+        <div class="volume-row">
+          <button id="btnMute" class="t-btn small" data-action="toggle_mute" title="静音">🔇</button>
+          <button id="btnVolDown" class="t-btn small" data-action="volume_down" title="音量-">−</button>
+          <input id="volumeSlider" class="slider" type="range" min="0" max="100" value="50">
+          <span id="volumeLabel" class="volume-label">--</span>
+          <button id="btnVolUp" class="t-btn small" data-action="volume_up" title="音量+">+</button>
+        </div>
+        <div class="meter-row">
+          <span class="meter-label">他人响度</span>
+          <div class="meter" title="所选音频端点的实时峰值，反映别人在语音里听到的响度">
+            <div id="meterBar" class="meter-bar"></div>
+          </div>
+        </div>
       </section>
 
       <section id="categoryCard" class="card hidden">
@@ -169,6 +177,14 @@
         <div class="set-hint">「长按」模式声音结束后多按一会儿再松开，盖住收尾截断（300~1000ms）</div>
         <button id="btnPttTest" class="btn-primary btn-ghost">🔊 试按一下（验证按键是否生效）</button>
         <div id="pttTestMsg" class="set-hint"></div>
+      </div>
+      <div class="set-sec">
+        <div class="set-title">🔊 响度参考表</div>
+        <p class="set-hint">选择要监测的音频端点；表中峰值即别人在语音里听到的大致响度。默认优先虚拟声卡采集输出。</p>
+        <div class="set-row">
+          <span class="set-key">监测端点</span>
+          <select id="audioDeviceSelect" class="select"></select>
+        </div>
       </div>
       <div class="set-sec">
         <div class="set-title">🏷 关于</div>

@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from deck import __version__
+from deck import audio_meter
 from deck.adapters import BUILTIN_ADAPTERS
 from deck.adapters.base import BaseAdapter, Unsupported
 from deck.config import save as save_config
@@ -35,6 +36,10 @@ class AdapterSwitch(BaseModel):
 
 class VolumeSet(BaseModel):
     volume: int
+
+
+class AudioMeterDevice(BaseModel):
+    device_id: Optional[str] = None
 
 
 class ProfileSwitch(BaseModel):
@@ -121,6 +126,10 @@ class ServerApp:
         if auth.get("enabled"):
             return auth.get("token")
         return None
+
+    def _meter_device(self) -> Optional[str]:
+        audio = self.cfg.get("audio") or {}
+        return audio.get("meter_device")
 
     def _persist(self) -> None:
         if self.config_path is not None:
@@ -224,6 +233,12 @@ class ServerApp:
             except Exception:  # noqa: BLE001
                 pass
 
+        try:
+            state.meter_peak = audio_meter.peak(self._meter_device())
+        except Exception:  # noqa: BLE001
+            state.meter_peak = None
+        state.meter_device = self._meter_device()
+
         if "sounds" in active.capabilities:
             try:
                 sounds = active.get_sounds()
@@ -250,7 +265,34 @@ class ServerApp:
         except Exception:  # noqa: BLE001
             pass
 
+        try:
+            state.audio_devices = audio_meter.list_devices()
+        except Exception:  # noqa: BLE001
+            state.audio_devices = []
+
         return state
+
+    def _live_snapshot(self) -> dict:
+        """轻量快照：仅播放进度、音量与电平，供高频 WS 推送，避免重复拉取列表/分类树。"""
+        snap: dict = {}
+        active = self.registry.active
+        if active is None:
+            return snap
+        try:
+            snap["playback"] = active.get_playback().model_dump()
+        except Exception:  # noqa: BLE001
+            pass
+        if "volume" in active.capabilities:
+            try:
+                snap["volume"] = active.get_volume()
+                snap["muted"] = active.get_muted()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            snap["meter_peak"] = audio_meter.peak(self._meter_device())
+        except Exception:  # noqa: BLE001
+            snap["meter_peak"] = None
+        return snap
 
     @staticmethod
     def _prune_categories(categories: list, max_per_cat: int = 200) -> list:
@@ -358,7 +400,23 @@ class ServerApp:
                 raise HTTPException(status_code=400, detail="不支持音量调节")
             except Exception:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="音量调节失败")
-            return {"ok": True}
+            result: dict = {"ok": True}
+            try:
+                result["volume"] = active.get_volume()
+                result["muted"] = active.get_muted()
+            except Exception:  # noqa: BLE001
+                pass
+            return result
+
+        @app.get("/api/audio-devices")
+        def api_audio_devices(_=Depends(auth)) -> list[dict]:
+            return audio_meter.list_devices(force=True)
+
+        @app.post("/api/audio-meter-device")
+        def api_audio_meter_device(payload: AudioMeterDevice, _=Depends(auth)) -> dict:
+            self.cfg.setdefault("audio", {})["meter_device"] = payload.device_id
+            self._persist()
+            return {"ok": True, "meter_device": payload.device_id}
 
         @app.post("/api/profile")
         def api_profile(payload: ProfileSwitch, _=Depends(auth)) -> dict:
@@ -629,11 +687,17 @@ class ServerApp:
                     return
             await websocket.accept()
             loop = asyncio.get_running_loop()
+            tick = 0
             try:
                 while True:
-                    await asyncio.sleep(1.5)
-                    state = await loop.run_in_executor(None, self._state)
-                    await websocket.send_json(state.model_dump())
+                    await asyncio.sleep(0.5)
+                    if tick % 3 == 0:
+                        state = await loop.run_in_executor(None, self._state)
+                        await websocket.send_json(state.model_dump())
+                    else:
+                        snap = await loop.run_in_executor(None, self._live_snapshot)
+                        await websocket.send_json(snap)
+                    tick += 1
             except WebSocketDisconnect:
                 pass
             except Exception:  # noqa: BLE001

@@ -195,6 +195,30 @@ def test_volume(client):
     assert body["volume"] == 66
 
 
+def test_state_audio_meter_fields(client):
+    body = client.get("/api/state", headers=_auth()).json()
+    assert "meter_peak" in body
+    assert "meter_device" in body
+    assert isinstance(body["audio_devices"], list)
+
+
+def test_audio_devices_endpoint(client):
+    r = client.get("/api/audio-devices", headers=_auth())
+    assert r.status_code == 200
+    assert isinstance(r.json(), list)
+
+
+def test_meter_device_persist(client):
+    r = client.post("/api/audio-meter-device", json={"device_id": "dev-x"}, headers=_auth())
+    assert r.status_code == 200
+    body = client.get("/api/state", headers=_auth()).json()
+    assert body["meter_device"] == "dev-x"
+    # 清空选择回自动模式
+    r = client.post("/api/audio-meter-device", json={"device_id": None}, headers=_auth())
+    assert r.status_code == 200
+
+
+
 def test_sound_play(client):
     r = client.post("/api/sound/play", json={"id": "1"}, headers=_auth())
     assert r.status_code == 200
@@ -231,6 +255,15 @@ def test_websocket_push(client):
         assert data["adapter"] == "stub"
         assert data["playback"]["status"] == "playing"
         assert "version" in data
+
+
+def test_websocket_light_snapshot(client):
+    with client.websocket_connect("/ws?token=" + AUTH_TOKEN) as ws:
+        ws.receive_json()  # 首条全量状态
+        data = ws.receive_json()  # 第二条轻量快照
+        assert isinstance(data["playback"], dict)
+        assert data["playback"]["status"] == "playing"
+        assert "meter_peak" in data
 
 
 def test_websocket_rejects_bad_token(client):

@@ -404,6 +404,7 @@
     renderPttDot();
     renderNowPlaying();
     renderVolumeLight();
+    renderMeter();
     renderSounds();
   }
 
@@ -416,6 +417,14 @@
       $("volumeLabel").textContent = state.muted ? "静音" : state.volume + "%";
       $("btnMute").textContent = state.muted ? "🔇" : "🔊";
     }
+  }
+
+  function renderMeter() {
+    var bar = $("meterBar");
+    if (!bar) return;
+    var peak = typeof state.meter_peak === "number" ? state.meter_peak : 0;
+    var pct = Math.max(0, Math.min(100, peak * 100));
+    bar.style.width = pct + "%";
   }
 
   function refresh() {
@@ -501,12 +510,27 @@
         .catch(showError);
     });
 
+    $("audioDeviceSelect").addEventListener("change", function () {
+      var devId = this.value || null;
+      api("/api/audio-meter-device", { method: "POST", body: JSON.stringify({ device_id: devId }) })
+        .then(function () { state.meter_device = devId; toast("监测端点已切换"); })
+        .catch(showError);
+    });
+
     var slider = $("volumeSlider");
     slider.addEventListener("input", function () {
       $("volumeLabel").textContent = this.value + "%";
     });
     slider.addEventListener("change", function () {
-      api("/api/volume", { method: "POST", body: JSON.stringify({ volume: parseInt(this.value, 10) }) }).catch(showError);
+      api("/api/volume", { method: "POST", body: JSON.stringify({ volume: parseInt(this.value, 10) }) })
+        .then(function (res) {
+          if (res && typeof res.volume === "number") {
+            state.volume = res.volume;
+            state.muted = res.muted;
+            renderVolumeLight();
+          }
+        })
+        .catch(showError);
     });
 
     $("trackFilter").addEventListener("input", renderTracks);
@@ -551,12 +575,32 @@
     $("pttModeTap").classList.toggle("active", pttMode === "tap");
   }
 
+  function renderAudioDevices() {
+    var sel = $("audioDeviceSelect");
+    if (!sel) return;
+    var devices = state.audio_devices || [];
+    sel.innerHTML = "";
+    var auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = "自动（默认虚拟声卡 / 麦克风）";
+    sel.appendChild(auto);
+    devices.forEach(function (d) {
+      var opt = document.createElement("option");
+      opt.value = d.id;
+      var prefix = d.flow === "capture" ? "🎙 " : "🔊 ";
+      opt.textContent = prefix + d.name;
+      sel.appendChild(opt);
+    });
+    sel.value = state.meter_device || "";
+  }
+
   function openSettings() {
     $("setModal").classList.remove("hidden");
     $("pttTestMsg").textContent = "";
     if (state) {
       $("setServerUrl").textContent = state.server_url || location.origin;
       $("setToken").textContent = state.token || "（已关闭口令）";
+      renderAudioDevices();
     }
     api("/api/ptt").then(function (p) {
       $("pttEnabled").checked = !!p.enabled;
@@ -644,8 +688,8 @@
       try {
         var s = JSON.parse(ev.data);
         if (!state) { state = s; render(); return; }
-        // 适配器/版本变化：全量刷新，避免残留旧列表
-        if (s.adapter !== state.adapter || s.version !== state.version) {
+        // 适配器/版本变化：全量刷新，避免残留旧列表（轻量快照不带这两个字段，跳过）
+        if ((s.adapter || s.version) && (s.adapter !== state.adapter || s.version !== state.version)) {
           state = s;
           render();
           loadTracks();
@@ -655,6 +699,7 @@
         state.playback = s.playback;
         state.volume = s.volume;
         state.muted = s.muted;
+        state.meter_peak = s.meter_peak;
         state.profile = s.profile;
         state.profiles = s.profiles;
         state.adapters = s.adapters;
@@ -721,6 +766,15 @@
   }
 
   /* ---------- 启动 ---------- */
+  // 进度条本地平滑推进：后端快照间隔内按播放状态前移位置，避免条形图一跳一跳
+  setInterval(function () {
+    if (!state || seeking) return;
+    var pb = state.playback;
+    if (!pb || pb.status !== "playing" || pb.duration_ms <= 0) return;
+    pb.position_ms = Math.min(pb.duration_ms, pb.position_ms + 250);
+    renderNowPlaying();
+  }, 250);
+
   bindActions();
   loadVersion();
   refresh().then(connectWs);

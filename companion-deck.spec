@@ -23,6 +23,11 @@ hiddenimports = [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "PIL.Image",
+    "comtypes",
+    "psutil",
+    "pycaw.utils",
+    "pycaw.api.endpointvolume",
+    "pycaw.api.mmdeviceapi",
 ]
 
 a = Analysis(

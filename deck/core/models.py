@@ -86,6 +86,10 @@ class DeckState(BaseModel):
     playback: PlaybackInfo = Field(default_factory=PlaybackInfo)
     volume: Optional[int] = None
     muted: Optional[bool] = None
+    # 所选音频端点实时峰值（0~1），用于“他人听到的响度”参考表
+    meter_peak: Optional[float] = None
+    meter_device: Optional[str] = None
+    audio_devices: list[dict] = Field(default_factory=list)
     sounds: list[SoundButton] = Field(default_factory=list)
     profile: Optional[str] = None
     profiles: list[str] = Field(default_factory=list)
