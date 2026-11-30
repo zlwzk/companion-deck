@@ -22,10 +22,11 @@ from deck.ptt import LEAD_RANGE, MODES as PTT_MODES, TAIL_RANGE, TAP_RANGE
 from deck.ptt import PttController, clamp_ms, normalize_key
 from deck.security import make_auth_dep
 from deck.tray import is_supported as tray_supported
+from deck.paths import web_dir
 
 logger = logging.getLogger("companiondeck")
 
-WEB_DIR = Path(__file__).resolve().parent / "web"
+WEB_DIR = web_dir()
 
 
 class AdapterSwitch(BaseModel):
@@ -100,6 +101,9 @@ class ServerApp:
         # PTT 自动按键：播放时自动按下游戏语音键
         self.ptt = PttController(lambda: self.cfg.get("ptt") or {})
         self._ptt_monitor_started = False
+        # 适配器在线状态短缓存（避免 WS 1.5s 轮询对目标软件造成过密调用）
+        self._avail_cache: dict[str, tuple[bool, float]] = {}
+        self._avail_ttl = 2.0
 
         self.app = FastAPI(title="CompanionDeck", version=__version__)
         self._setup_routes()
@@ -107,11 +111,10 @@ class ServerApp:
     # ---------- 初始化 ----------
     def _activate_initial(self) -> None:
         preferred = self.cfg.get("active_adapter") or "soundpad"
-        if preferred in self.registry._adapters:
+        if self.registry.get(preferred) is not None:
             self.registry.activate(preferred)
-        elif self.registry._adapters:
-            first = next(iter(self.registry._adapters))
-            self.registry.activate(first)
+        elif self.registry.names():
+            self.registry.activate(self.registry.names()[0])
 
     def _get_token(self) -> Optional[str]:
         auth = self.cfg.get("auth") or {}
@@ -163,6 +166,21 @@ class ServerApp:
 
         threading.Thread(target=loop, name="ptt-monitor", daemon=True).start()
 
+    def _available(self, adapter: BaseAdapter) -> bool:
+        """适配器在线状态短 TTL 缓存，降低对目标软件的调用密度。"""
+        import time
+
+        now = time.monotonic()
+        cached = self._avail_cache.get(adapter.name)
+        if cached and now - cached[1] < self._avail_ttl:
+            return cached[0]
+        try:
+            result = adapter.available()
+        except Exception:  # noqa: BLE001
+            result = False
+        self._avail_cache[adapter.name] = (result, now)
+        return result
+
     # ---------- 状态聚合 ----------
     def _state(self) -> DeckState:
         state = DeckState(
@@ -171,11 +189,11 @@ class ServerApp:
         )
         state.ptt_enabled = bool((self.cfg.get("ptt") or {}).get("enabled", False))
         state.ptt_holding = self.ptt.is_holding()
+        state.server_url = self._lan_url()
+        state.token = self._get_token()
+        state.ui = dict(self.cfg.get("ui") or {})
         for adapter in self.registry.all():
-            try:
-                available = adapter.available()
-            except Exception:  # noqa: BLE001
-                available = False
+            available = self._available(adapter)
             state.adapters.append(
                 AdapterInfo(
                     name=adapter.name,
@@ -192,10 +210,7 @@ class ServerApp:
             return state
         state.adapter = active.name
         state.adapter_display = active.display_name
-        try:
-            state.adapter_available = active.available()
-        except Exception:  # noqa: BLE001
-            state.adapter_available = False
+        state.adapter_available = self._available(active)
 
         try:
             state.playback = active.get_playback()
@@ -355,22 +370,48 @@ class ServerApp:
             except Unsupported:
                 raise HTTPException(status_code=400, detail="当前适配器不支持热键方案")
             if payload.profile in active.profiles():
-                self.cfg.setdefault("adapters", {}).setdefault("profile", {})[
+                self.cfg.setdefault("adapters", {}).setdefault(active.name, {})[
                     "active_profile"
                 ] = payload.profile
                 self._persist()
             return self._state().model_dump()
+
+        def _resolve_sound(active: BaseAdapter, sound_id: str):
+            """统一解析播放目标：优先声音按钮 id，回退 Track 索引/名称匹配。"""
+            try:
+                sounds = active.get_sounds()
+            except Exception:  # noqa: BLE001
+                sounds = []
+            sound = next((s for s in sounds if s.id == sound_id), None)
+            if sound is not None:
+                return sound
+            # 回退：按 Track 索引匹配（声音列表卡片传入的是索引字符串）
+            try:
+                tracks = active.get_tracks()
+            except Exception:  # noqa: BLE001
+                tracks = []
+            track = next(
+                (t for t in tracks if str(t.index) == sound_id or t.name == sound_id),
+                None,
+            )
+            if track is not None and track.index is not None:
+                return SoundButton(
+                    id=str(track.index),
+                    name=track.name,
+                    kind="index",
+                    index=track.index,
+                    category=track.category,
+                    category_index=track.category_index,
+                    position_in_category=track.position_in_category,
+                )
+            return None
 
         @app.post("/api/sound/play")
         def api_sound_play(payload: SoundPlay, _=Depends(auth)) -> dict:
             active = self.registry.active
             if active is None:
                 raise HTTPException(status_code=503, detail="没有可用适配器")
-            try:
-                sounds = active.get_sounds()
-            except Exception:  # noqa: BLE001
-                sounds = []
-            sound = next((s for s in sounds if s.id == payload.id), None)
+            sound = _resolve_sound(active, payload.id)
             if sound is None:
                 raise HTTPException(status_code=404, detail="声音不存在")
             try:

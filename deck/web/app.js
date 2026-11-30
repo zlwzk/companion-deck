@@ -11,6 +11,7 @@
   var ws = null;
   var wsRetry = 0;
   var seeking = false;
+  var soundKeyword = "";
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -28,7 +29,7 @@
       if (!r.ok) {
         return r.json().then(function (j) {
           throw new Error(j.detail || ("HTTP " + r.status));
-        });
+        }).catch(function () { throw new Error("HTTP " + r.status); });
       }
       var ct = r.headers.get("content-type") || "";
       return ct.indexOf("json") >= 0 ? r.json() : r.text();
@@ -42,10 +43,32 @@
     return m + ":" + (sec < 10 ? "0" : "") + sec;
   }
 
+  /* ---------- 轻量提示 toast ---------- */
+  function toast(message, kind) {
+    var wrap = $("toastWrap");
+    var el = document.createElement("div");
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.textContent = message;
+    wrap.appendChild(el);
+    setTimeout(function () {
+      el.classList.add("show");
+    }, 10);
+    setTimeout(function () {
+      el.classList.remove("show");
+      setTimeout(function () { el.remove(); }, 300);
+    }, 2600);
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { toast("已复制"); });
+    }
+    return Promise.reject(new Error("当前浏览器不支持复制"));
+  }
+
   /* ---------- 适配器 / 传输 / 音量 ---------- */
   function renderAdapterSelect() {
     var sel = $("adapterSelect");
-    var current = sel.value;
     sel.innerHTML = "";
     (state.adapters || []).forEach(function (a) {
       var opt = document.createElement("option");
@@ -53,7 +76,6 @@
       opt.textContent = a.display_name + (a.available ? "" : "（离线）");
       sel.appendChild(opt);
     });
-    if (current) sel.value = current;
     sel.value = state.adapter || "";
     var active = (state.adapters || []).find(function (a) { return a.name === state.adapter; });
     $("adapterDesc").textContent = active ? active.description : "";
@@ -61,6 +83,10 @@
 
   function activeAdapter() {
     return (state.adapters || []).find(function (a) { return a.name === state.adapter; });
+  }
+
+  function activeCaps() {
+    return activeAdapter() ? activeAdapter().capabilities || [] : [];
   }
 
   function renderTransport() {
@@ -72,9 +98,14 @@
       var btn = document.querySelector('[data-action="' + act + '"]');
       if (btn) btn.classList.toggle("hidden", actions.indexOf(act) < 0);
     });
-    // 随机按钮：仅当适配器支持 random 能力时显示
-    var caps = activeAdapter() ? activeAdapter().capabilities || [] : [];
-    $("btnRandom").classList.toggle("hidden", caps.indexOf("random") < 0);
+    var caps = activeCaps();
+    var showRandom = caps.indexOf("random") >= 0 && uiPref("show_random_button", true);
+    $("btnRandom").classList.toggle("hidden", !showRandom);
+  }
+
+  function uiPref(key, fallback) {
+    var ui = state && state.ui ? state.ui : {};
+    return ui[key] === undefined ? fallback : ui[key];
   }
 
   function renderVolume() {
@@ -113,6 +144,9 @@
     if (!seeking) $("progressBar").style.width = pct + "%";
     $("timeInfo").textContent = fmtTime(pb.position_ms) + " / " + fmtTime(pb.duration_ms);
     $("btnPlay").textContent = pb.status === "playing" ? "⏸" : "▶";
+    // 进度跳转能力门控
+    var canSeek = activeCaps().indexOf("seek") >= 0;
+    $("progressTrack").classList.toggle("no-seek", !canSeek);
   }
 
   function renderProfiles() {
@@ -135,16 +169,14 @@
   /* ---------- 分类 Tab ---------- */
   function renderCategories() {
     var card = $("categoryCard");
-    var caps = activeAdapter() ? activeAdapter().capabilities || [] : [];
+    var caps = activeCaps();
     if (caps.indexOf("categories") < 0) { card.classList.add("hidden"); return; }
-    card.classList.remove("hidden");
-    var tabsEl = $("catTabs");
-    tabsEl.innerHTML = "";
     categories = state.categories || [];
     if (!categories.length) { card.classList.add("hidden"); return; }
     card.classList.remove("hidden");
+    var tabsEl = $("catTabs");
+    tabsEl.innerHTML = "";
 
-    // 默认选中第一个非隐藏分类
     if (activeCatIdx === null || !categories.find(function (c) { return c.index === activeCatIdx; })) {
       var first = categories.find(function (c) { return !c.hidden; }) || categories[0];
       activeCatIdx = first ? first.index : null;
@@ -163,14 +195,21 @@
     });
   }
 
-  /* ---------- 声音面板（按当前 Tab 分类） ---------- */
+  /* ---------- 声音面板（按当前 Tab 分类 + 搜索过滤） ---------- */
   function currentCategory() {
     return categories.find(function (c) { return c.index === activeCatIdx; });
   }
 
+  function matchSound(s) {
+    if (!soundKeyword) return true;
+    var name = (s.name || "").toLowerCase();
+    var cat = (s.category || "").toLowerCase();
+    return name.indexOf(soundKeyword) >= 0 || cat.indexOf(soundKeyword) >= 0;
+  }
+
   function renderSounds() {
     var card = $("soundsCard");
-    var caps = activeAdapter() ? activeAdapter().capabilities || [] : [];
+    var caps = activeCaps();
     if (caps.indexOf("sounds") < 0 && caps.indexOf("categories") < 0) {
       card.classList.add("hidden"); return;
     }
@@ -180,14 +219,13 @@
     var wrap = $("soundsWrap");
     wrap.innerHTML = "";
 
-    // 若有分类且当前选中了某分类：只显示该分类的声音
-    if (categories.length && currentCategory()) {
+    var inCategory = categories.length && currentCategory();
+    if (inCategory) {
       var cur = currentCategory();
       sounds = sounds.filter(function (s) {
         return s.category_index === cur.index || s.category === cur.name;
       });
       if (!sounds.length && cur.sounds && cur.sounds.length) {
-        // 用 categories 树里的声音兜底
         cur.sounds.forEach(function (t, i) {
           var btn = makeSoundButton({
             id: "cat" + cur.index + "-" + (t.index || i),
@@ -203,21 +241,20 @@
         return;
       }
     }
+
+    sounds = sounds.filter(matchSound);
     if (!sounds.length) {
       var empty = document.createElement("div");
       empty.className = "hint";
-      empty.textContent = "（当前分类没有声音）";
+      empty.textContent = soundKeyword ? "（没有匹配的声音）" : "（当前分类没有声音）";
       wrap.appendChild(empty);
       return;
     }
-    sounds.forEach(function (s) {
-      wrap.appendChild(makeSoundButton(s, pbIdx));
-    });
+    sounds.forEach(function (s) { wrap.appendChild(makeSoundButton(s, pbIdx)); });
   }
 
   /* ---------- 点播声音：乐观更新页头 + 滚动到顶部 ---------- */
   function playSound(id, name) {
-    // 立即把"正在播放"切为新声音，不等服务端轮询（解决显示旧声音信息的问题）
     if (state) {
       state.playback = Object.assign({}, state.playback, {
         status: "playing",
@@ -225,7 +262,7 @@
         position_ms: 0,
       });
       renderNowPlaying();
-      renderSounds(); // 同步按钮高亮
+      renderSounds();
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
     api("/api/sound/play", { method: "POST", body: JSON.stringify({ id: id }) })
@@ -238,15 +275,16 @@
     btn.className = "sound-btn";
     if (s.index != null && s.index === playingIdx) btn.classList.add("playing");
     btn.textContent = s.name;
-    btn.addEventListener("click", function () {
-      playSound(s.id, s.name);
-    });
+    if (s.category) btn.title = s.category;
+    btn.addEventListener("click", function () { playSound(s.id, s.name); });
     return btn;
   }
 
   function renderTracks() {
     var card = $("tracksCard");
-    var canTracks = activeAdapter() && activeAdapter().capabilities.indexOf("tracks") >= 0;
+    var caps = activeCaps();
+    // 有分类能力的适配器以分类网格为主，扁平列表不再重复展示
+    var canTracks = caps.indexOf("tracks") >= 0 && caps.indexOf("categories") < 0;
     card.classList.toggle("hidden", !canTracks);
     if (!canTracks) return;
     var kw = ($("trackFilter").value || "").trim().toLowerCase();
@@ -325,9 +363,7 @@
     li.appendChild(idx); li.appendChild(name);
     if (meta.textContent) li.appendChild(meta);
     li.appendChild(play);
-    li.addEventListener("click", function () {
-      playSound(String(t.index), t.name);
-    });
+    li.addEventListener("click", function () { playSound(String(t.index), t.name); });
     return li;
   }
 
@@ -345,6 +381,7 @@
     $("connText").textContent = ok ? "已连接" : (state.adapter ? "目标离线" : "无适配器");
     $("verTag").textContent = state.version ? "v" + state.version : "";
     renderPttDot();
+    $("btnQr").classList.toggle("hidden", !uiPref("show_qr_button", true));
     if (state.adapter && !ok) showError(new Error("目标软件（" + state.adapter_display + "）当前不可用，请确认它正在运行"));
   }
 
@@ -355,7 +392,7 @@
     renderPttDot();
     renderNowPlaying();
     renderVolumeLight();
-    renderSounds(); // 刷新"当前播放"高亮
+    renderSounds();
   }
 
   function renderVolumeLight() {
@@ -373,6 +410,7 @@
     return api("/api/state").then(function (s) {
       state = s;
       render();
+      return loadTracks();
     }).catch(function (e) {
       if (e.message !== "unauthorized") showError(e);
     });
@@ -395,6 +433,7 @@
     }
     var moved = false;
     track.addEventListener("pointerdown", function (ev) {
+      if (track.classList.contains("no-seek")) return;
       seeking = true; moved = false;
       var pos = seekFromEvent(ev);
       if (pos != null) bar.style.width = ((pos / (state.playback || {}).duration_ms) * 100) + "%";
@@ -434,6 +473,8 @@
         .then(refresh).catch(showError);
     });
 
+    $("btnReload").addEventListener("click", function () { refresh().then(function () { toast("声音列表已刷新"); }); });
+
     $("btnCatPrev").addEventListener("click", function () {
       api("/api/category/prev", { method: "POST" }).then(function (s) { state = s; render(); }).catch(showError);
     });
@@ -457,20 +498,21 @@
     });
 
     $("trackFilter").addEventListener("input", renderTracks);
+    $("soundFilter").addEventListener("input", function () {
+      soundKeyword = (this.value || "").trim().toLowerCase();
+      renderSounds();
+    });
 
     bindProgressSeek();
 
     // QR 弹窗
     $("btnQr").addEventListener("click", openQr);
-    $("btnQrClose").addEventListener("click", function () {
-      $("qrModal").classList.add("hidden");
-    });
+    $("btnQrClose").addEventListener("click", function () { $("qrModal").classList.add("hidden"); });
+    $("btnQrCopy").addEventListener("click", function () { copyText(qrUrl()).catch(showError); });
 
     // 设置弹窗
     $("btnSettings").addEventListener("click", openSettings);
-    $("btnSetClose").addEventListener("click", function () {
-      $("setModal").classList.add("hidden");
-    });
+    $("btnSetClose").addEventListener("click", function () { $("setModal").classList.add("hidden"); });
     $("btnSetSave").addEventListener("click", saveSettings);
     $("pttModeHold").addEventListener("click", function () { pttMode = "hold"; renderPttMode(); });
     $("pttModeTap").addEventListener("click", function () { pttMode = "tap"; renderPttMode(); });
@@ -483,6 +525,9 @@
       api("/api/ptt/test", { method: "POST" }).then(function (r) {
         msg.textContent = "已按下并松开「" + r.key + "」，请确认游戏内语音是否被激活";
       }).catch(function (e) { msg.textContent = "试按失败：" + e.message; });
+    });
+    $("btnCopyToken").addEventListener("click", function () {
+      if (state && state.token) copyText(state.token).catch(showError);
     });
   }
 
@@ -497,6 +542,10 @@
   function openSettings() {
     $("setModal").classList.remove("hidden");
     $("pttTestMsg").textContent = "";
+    if (state) {
+      $("setServerUrl").textContent = state.server_url || location.origin;
+      $("setToken").textContent = state.token || "（已关闭口令）";
+    }
     api("/api/ptt").then(function (p) {
       $("pttEnabled").checked = !!p.enabled;
       $("pttKey").value = p.key || "V";
@@ -522,6 +571,7 @@
         state.ptt_enabled = payload.enabled;
         renderPttDot();
         $("setModal").classList.add("hidden");
+        toast("设置已保存");
       })
       .catch(showError);
   }
@@ -544,15 +594,19 @@
   }
 
   /* ---------- 二维码扫码连接 ---------- */
+  function qrUrl() {
+    var base = location.origin + location.pathname;
+    return token ? base + "?token=" + encodeURIComponent(token) : base;
+  }
+
   function openQr() {
     var modal = $("qrModal");
     var wrap = $("qrWrap");
     var addr = $("qrAddr");
+    var url = qrUrl();
     wrap.innerHTML = "正在生成…";
     addr.textContent = "";
     modal.classList.remove("hidden");
-    // 构造带 token 的 URL（用当前页面 host + token）
-    var url = location.href;
     var img = new Image();
     img.src = "/api/qr?url=" + encodeURIComponent(url);
     img.alt = "扫码连接二维码";
@@ -578,19 +632,25 @@
       try {
         var s = JSON.parse(ev.data);
         if (!state) { state = s; render(); return; }
-        if (s.adapter === state.adapter && s.version === state.version) {
-          state.adapter_available = s.adapter_available;
-          state.playback = s.playback;
-          state.volume = s.volume;
-          state.muted = s.muted;
-          state.profile = s.profile;
-          state.profiles = s.profiles;
-          state.adapters = s.adapters;
-          state.ptt_enabled = s.ptt_enabled;
-          state.ptt_holding = s.ptt_holding;
-          if (s.categories) state.categories = s.categories;
-          renderLight();
+        // 适配器/版本变化：全量刷新，避免残留旧列表
+        if (s.adapter !== state.adapter || s.version !== state.version) {
+          state = s;
+          render();
+          loadTracks();
+          return;
         }
+        state.adapter_available = s.adapter_available;
+        state.playback = s.playback;
+        state.volume = s.volume;
+        state.muted = s.muted;
+        state.profile = s.profile;
+        state.profiles = s.profiles;
+        state.adapters = s.adapters;
+        state.ptt_enabled = s.ptt_enabled;
+        state.ptt_holding = s.ptt_holding;
+        if (s.categories) state.categories = s.categories;
+        if (s.sounds) state.sounds = s.sounds;
+        renderLight();
       } catch (e) { /* ignore */ }
     };
     ws.onclose = function () {
@@ -611,9 +671,11 @@
   }
 
   function showError(err) {
+    var msg = (err && err.message) ? err.message : "操作失败";
     var dot = $("statusDot");
     dot.className = "dot err";
     $("connText").textContent = "错误";
+    toast(msg, "err");
     console.error("[CompanionDeck]", err);
   }
 
@@ -639,7 +701,6 @@
       }
       if (nowText) $("verNow").textContent = nowText;
       $("verNew").innerHTML = newHtml;
-      // 设置弹窗「关于」区同步
       $("setVerNow").textContent = nowText;
       $("setVerNew").innerHTML = newHtml;
     }).catch(function () { /* 离线时静默 */ });

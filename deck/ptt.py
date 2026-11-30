@@ -145,6 +145,10 @@ class PttController:
         if not cfg["enabled"]:
             return
         now = time.monotonic()
+        vk = vk_code(cfg["key"])
+        hold: bool
+        tap_s = 0.0
+        lead_s = 0.0
         with self._lock:
             self._cancel_tail_timer_locked()  # 新播放先到：取消尾巴松开，按键保持
             if now - self._last_trigger < _DEDUP_SECONDS:
@@ -152,15 +156,21 @@ class PttController:
             self._last_trigger = now
             if self._holding:
                 return  # 已按住，无需重复按
-            vk = vk_code(cfg["key"])
             if cfg["mode"] == "tap":
                 self._down(vk)
-                time.sleep(cfg["tap_ms"] / 1000)
-                self._up(vk)
+                tap_s = cfg["tap_ms"] / 1000
+                hold = False
             else:
                 self._down(vk)
                 self._holding = True
-                time.sleep(cfg["lead_ms"] / 1000)
+                lead_s = cfg["lead_ms"] / 1000
+                hold = True
+        # 延时放在锁外：避免阻塞其他 PTT 调用与状态读取
+        if cfg["mode"] == "tap":
+            time.sleep(tap_s)
+            self._up(vk)
+        elif hold:
+            time.sleep(lead_s)
 
     def on_playback(self, playing: bool) -> None:
         """监控层调用：外部触发的播放补按；停止/暂停时按 tail_ms 延迟松开。"""

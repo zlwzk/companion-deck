@@ -8,7 +8,9 @@ import secrets
 import threading
 from pathlib import Path
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+from deck.paths import config_file
+
+CONFIG_PATH = config_file()
 
 _lock = threading.Lock()
 
@@ -93,9 +95,9 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def load(path: Path | str = CONFIG_PATH) -> dict:
+def load(path: Path | str | None = CONFIG_PATH) -> dict:
     with _lock:
-        path = Path(path)
+        path = Path(path) if path else CONFIG_PATH
         if not path.exists():
             cfg = copy.deepcopy(DEFAULTS)
             if cfg["auth"]["token"] is None:

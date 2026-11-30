@@ -16,6 +16,12 @@ class AdapterRegistry:
     def register(self, adapter: "BaseAdapter") -> None:
         self._adapters[adapter.name] = adapter
 
+    def get(self, name: str) -> "BaseAdapter | None":
+        return self._adapters.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._adapters.keys())
+
     def activate(self, name: str) -> "BaseAdapter":
         if name not in self._adapters:
             raise KeyError(name)

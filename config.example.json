@@ -17,6 +17,14 @@
     "tray": true,
     "autostart": false
   },
+  "ptt": {
+    "enabled": false,
+    "key": "V",
+    "mode": "hold",
+    "lead_ms": 150,
+    "tap_ms": 60,
+    "tail_ms": 500
+  },
   "adapters": {
     "soundpad": {
       "enabled": true,

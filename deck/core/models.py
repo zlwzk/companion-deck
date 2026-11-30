@@ -98,3 +98,7 @@ class DeckState(BaseModel):
     # PTT 自动按键：是否启用 / 语音键是否正被按住
     ptt_enabled: bool = False
     ptt_holding: bool = False
+    # 服务端展示信息（设置页只读展示，便于手机手动输入/扫码）
+    server_url: Optional[str] = None
+    token: Optional[str] = None
+    ui: dict = Field(default_factory=dict)

@@ -122,6 +122,25 @@ def test_build_sounds_with_categories_carries_category_info():
     assert buttons[2].position_in_category == 2
 
 
+def test_build_sounds_flattens_nested_subcategories():
+    adapter = _adapter()
+    xml = (
+        "<Categories>"
+        '<Category index="1" name="父分类">'
+        '<Category index="2" name="子分类">'
+        '<Sound index="6" title="D" playCount="1"/>'
+        "</Category>"
+        "</Category>"
+        "</Categories>"
+    )
+    cats = adapter._parse_categories(xml)
+    buttons = adapter._build_sounds([], cats)
+    assert len(buttons) == 1
+    assert buttons[0].index == 6
+    assert buttons[0].category_index == 2
+    assert buttons[0].category == "子分类"
+
+
 def test_build_sounds_configured_overrides_auto():
     adapter = SoundpadAdapter({"sounds": [{"name": "大笑", "kind": "hotkey", "hotkey": ["ctrl", "1"]}]})
     buttons = adapter._build_sounds([], [])

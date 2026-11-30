@@ -215,6 +215,14 @@ class SoundpadAdapter(BaseAdapter):
         self._refresh_cache()
         return self._cache_sounds
 
+    @staticmethod
+    def _iter_category_sounds(cat: Category):
+        """递归遍历分类树（含嵌套子分类）下的全部声音。"""
+        for t in cat.sounds:
+            yield t
+        for sub in cat.subcategories:
+            yield from SoundpadAdapter._iter_category_sounds(sub)
+
     def _build_sounds(
         self, tracks: list[Track], categories: list[Category]
     ) -> list[SoundButton]:
@@ -234,21 +242,22 @@ class SoundpadAdapter(BaseAdapter):
                     )
                 )
             return buttons
-        # 未配置时：从分类树构建按钮（携带分类信息以便 UI 分组）
+        # 未配置时：从分类树构建按钮（携带分类信息以便 UI 分组，递归展开子分类）
         buttons: list[SoundButton] = []
         for cat in categories:
-            for pos, t in enumerate(cat.sounds, start=1):
+            for t in self._iter_category_sounds(cat):
                 if t.index is None:
                     continue
+                position = t.position_in_category or len(buttons) + 1
                 buttons.append(
                     SoundButton(
-                        id=f"cat{cat.index}-{t.index}",
+                        id=f"cat{t.category_index}-{t.index}",
                         name=t.title or t.name,
                         kind="category_sound",
                         index=t.index,
-                        category=cat.name,
-                        category_index=cat.index,
-                        position_in_category=pos,
+                        category=t.category,
+                        category_index=t.category_index,
+                        position_in_category=position,
                     )
                 )
                 if len(buttons) >= 500:

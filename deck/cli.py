@@ -8,6 +8,7 @@ import socket
 import sys
 import threading
 import webbrowser
+from pathlib import Path
 from typing import Optional
 
 import uvicorn
@@ -74,6 +75,7 @@ def main() -> None:
     parser.add_argument("--autostart", choices=["on", "off", "status"], default=None,
                         help="管理开机自启：on=启用 / off=禁用 / status=查询")
     parser.add_argument("--cwd", type=str, default=None, help="开机自启时的工作目录（仅与 autostart on 配合使用）")
+    parser.add_argument("--config", type=str, default=None, help="指定配置文件路径（默认项目根目录 config.json）")
     args = parser.parse_args()
 
     # ---------- 开机自启子命令 ----------
@@ -82,7 +84,7 @@ def main() -> None:
         if args.autostart == "status":
             print(f"[{__app_name__}] 开机自启：{'已启用' if autostart.is_enabled() else '未启用'}")
         elif args.autostart == "on":
-            ok = autostart.enable()
+            ok = autostart.enable(cwd=args.cwd, config_path=args.config)
             print(f"[{__app_name__}] 启用开机自启：{'成功' if ok else '失败'}")
         else:
             ok = autostart.disable()
@@ -92,7 +94,7 @@ def main() -> None:
         if args.autostart == "status" and not autostart.is_enabled():
             return
 
-    cfg = load_config()
+    cfg = load_config(args.config)
     if args.port:
         cfg["server"]["port"] = args.port
     if args.host:
@@ -106,7 +108,8 @@ def main() -> None:
         print(f"[{__app_name__}] 可临时换端口启动：python -m deck --port 8391")
         raise SystemExit(1)
 
-    server_app = ServerApp(cfg, config_path=CONFIG_PATH)
+    config_path = Path(args.config) if args.config else CONFIG_PATH
+    server_app = ServerApp(cfg, config_path=config_path)
     app = server_app.app
 
     token = server_app._get_token()
@@ -231,9 +234,10 @@ def main() -> None:
     if tray_supported() and not args.no_tray:
         try:
             from deck.tray import TrayIcon
+            from deck.paths import assets_dir
 
             icon_path = None
-            assets = os.path.join(os.path.dirname(__file__), "..", "assets")
+            assets = str(assets_dir())
             if os.path.isdir(assets):
                 for name in ("icon.ico", "icon.png"):
                     p = os.path.join(assets, name)

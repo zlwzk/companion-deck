@@ -55,7 +55,10 @@ class StubAdapter(BaseAdapter):
         )
 
     def get_tracks(self):
-        return [Track(index=1, name="测试声音", path="C:\\sounds\\a.mp3", category="默认")]
+        return [
+            Track(index=1, name="测试声音", path="C:\\sounds\\a.mp3", category="默认"),
+            Track(index=7, name="回退声音", category="默认"),
+        ]
 
     def get_sounds(self):
         return [
@@ -197,6 +200,15 @@ def test_sound_play(client):
     assert r.status_code == 200
     r = client.post("/api/sound/play", json={"id": "missing"}, headers=_auth())
     assert r.status_code == 404
+
+
+def test_sound_play_fallback_by_track_index(client):
+    r = client.post("/api/sound/play", json={"id": "7"}, headers=_auth())
+    assert r.status_code == 200
+    body = client.get("/api/state", headers=_auth()).json()
+    assert body["token"] == AUTH_TOKEN
+    assert isinstance(body["ui"], dict)
+    assert "server_url" in body
 
 
 def test_tracks(client):

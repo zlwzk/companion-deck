@@ -71,10 +71,14 @@
       </section>
 
       <section id="soundsCard" class="card hidden">
-        <h2 class="card-label">声音面板</h2>
-        <div class="sound-toolbar">
-          <button id="btnCatRandom" class="chip" title="当前分类随机播放">🎲 当前分类随机</button>
+        <div class="sound-head">
+          <h2 class="card-label sound-title">声音面板</h2>
+          <div class="sound-toolbar">
+            <button id="btnCatRandom" class="chip" title="当前分类随机播放">🎲 当前分类随机</button>
+            <button id="btnReload" class="chip" title="重新读取声音列表">⟳ 刷新</button>
+          </div>
         </div>
+        <input id="soundFilter" class="filter" type="search" placeholder="在当前分类里搜索声音…">
         <div id="soundsWrap" class="grid"></div>
       </section>
 
@@ -87,6 +91,8 @@
 
     <footer class="foot">CompanionDeck <span id="verNow"></span><span id="verNew"></span> · 伴侣操控台 · 局域网直连</footer>
   </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
 
   <div id="tokenModal" class="modal hidden">
     <div class="modal-box">
@@ -103,6 +109,7 @@
       <p>用手机相机或扫码 App 扫描下方二维码，免输入地址与口令。</p>
       <div id="qrWrap" class="qr-wrap"></div>
       <div id="qrAddr" class="hint"></div>
+      <button id="btnQrCopy" class="btn-primary btn-ghost">复制地址</button>
       <button id="btnQrClose" class="btn-primary">关闭</button>
     </div>
   </div>
@@ -110,6 +117,19 @@
   <div id="setModal" class="modal hidden">
     <div class="modal-box">
       <h2>设置</h2>
+      <div class="set-sec">
+        <div class="set-title">🔗 连接信息</div>
+        <div class="set-row">
+          <span class="set-key">地址</span>
+          <span id="setServerUrl" class="set-info">--</span>
+        </div>
+        <div class="set-row">
+          <span class="set-key">口令</span>
+          <span id="setToken" class="set-info">--</span>
+          <button id="btnCopyToken" class="chip">复制</button>
+        </div>
+        <div class="set-hint">地址与口令在同一 Wi-Fi / 热点 / USB 直连的设备上可用。</div>
+      </div>
       <div class="set-sec">
         <div class="set-title">🎙 游戏语音自动按键</div>
         <p class="set-hint">播放声音时自动按下游戏内的「按键说话」键，实现半自动语音播放。</p>
