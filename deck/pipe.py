@@ -94,6 +94,17 @@ def _read_response(handle, timeout: float = 2.0) -> str | None:
             break
         else:
             time.sleep(0.01)
+    # 排空句柄内可能残留的字节，避免残留响应污染下一条命令的解析
+    drain_deadline = time.monotonic() + 0.03
+    while time.monotonic() < drain_deadline:
+        ok = _k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)
+        if not ok or available.value == 0:
+            break
+        buf = ctypes.create_string_buffer(int(available.value))
+        read = wt.DWORD(0)
+        if not _k32.ReadFile(handle, buf, int(available.value), ctypes.byref(read), None):
+            break
+
     if not chunks:
         return None  # 超时
     return b"".join(chunks).decode("utf-8", errors="replace")

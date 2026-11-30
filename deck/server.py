@@ -106,9 +106,11 @@ class ServerApp:
         # PTT 自动按键：播放时自动按下游戏语音键
         self.ptt = PttController(lambda: self.cfg.get("ptt") or {})
         self._ptt_monitor_started = False
-        # 适配器在线状态短缓存（避免 WS 1.5s 轮询对目标软件造成过密调用）
-        self._avail_cache: dict[str, tuple[bool, float]] = {}
+        # 适配器在线状态迟滞：连续多次探测失败才判离线，单次成功即恢复在线，
+        # 避免管道偶发超时/残留响应导致前端在「在线↔离线」之间反复横跳。
+        self._avail_state: dict[str, dict] = {}
         self._avail_ttl = 2.0
+        self._avail_fail_threshold = 3
 
         self.app = FastAPI(title="CompanionDeck", version=__version__)
         self._setup_routes()
@@ -176,19 +178,27 @@ class ServerApp:
         threading.Thread(target=loop, name="ptt-monitor", daemon=True).start()
 
     def _available(self, adapter: BaseAdapter) -> bool:
-        """适配器在线状态短 TTL 缓存，降低对目标软件的调用密度。"""
+        """适配器在线状态：带失败迟滞，避免单次探测抖动触发离线翻转。"""
         import time
 
         now = time.monotonic()
-        cached = self._avail_cache.get(adapter.name)
-        if cached and now - cached[1] < self._avail_ttl:
-            return cached[0]
+        state = self._avail_state.get(adapter.name)
+        if state and now - state["ts"] < self._avail_ttl:
+            return state["online"]
         try:
             result = adapter.available()
         except Exception:  # noqa: BLE001
             result = False
-        self._avail_cache[adapter.name] = (result, now)
-        return result
+        if result:
+            online, fails = True, 0
+        else:
+            prev_fails = state["fails"] if state else 0
+            fails = prev_fails + 1
+            was_online = state["online"] if state else False
+            # 连续失败达到阈值才置离线；未达阈值期间维持上一次在线结论
+            online = was_online and fails < self._avail_fail_threshold
+        self._avail_state[adapter.name] = {"online": online, "fails": fails, "ts": now}
+        return online
 
     # ---------- 状态聚合 ----------
     def _state(self) -> DeckState:
@@ -273,7 +283,7 @@ class ServerApp:
         return state
 
     def _live_snapshot(self) -> dict:
-        """轻量快照：仅播放进度、音量与电平，供高频 WS 推送，避免重复拉取列表/分类树。"""
+        """轻量快照：仅播放进度、音量、电平与在线状态，供高频 WS 推送，避免重复拉取列表/分类树。"""
         snap: dict = {}
         active = self.registry.active
         if active is None:
@@ -292,6 +302,7 @@ class ServerApp:
             snap["meter_peak"] = audio_meter.peak(self._meter_device())
         except Exception:  # noqa: BLE001
             snap["meter_peak"] = None
+        snap["adapter_available"] = self._available(active)
         return snap
 
     @staticmethod
@@ -701,7 +712,7 @@ class ServerApp:
             except WebSocketDisconnect:
                 pass
             except Exception:  # noqa: BLE001
-                logger.debug("WebSocket 连接结束", exc_info=True)
+                logger.warning("WebSocket 连接异常结束", exc_info=True)
 
     def _lan_url(self) -> Optional[str]:
         """返回首选局域网访问 URL（端口取配置）。

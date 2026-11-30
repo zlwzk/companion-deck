@@ -56,13 +56,32 @@ def list_devices(force: bool = False) -> list[dict]:
         return _enum_cache
 
 
-def _find_device(device_id: Optional[str]):
-    from pycaw.utils import AudioUtilities
+_obj_ts = 0.0
+_obj_cache: dict[str, object] = {}
+_OBJ_TTL = 10.0
 
-    for dev in AudioUtilities.GetAllDevices():
-        if getattr(dev, "id", "") == device_id:
-            return dev
-    return None
+
+def _device_objects() -> dict[str, object]:
+    """枚举 COM 设备对象并短缓存，避免每次峰值测量都重复枚举。"""
+    global _obj_ts, _obj_cache
+    now = __import__("time").monotonic()
+    if _obj_cache and now - _obj_ts < _OBJ_TTL:
+        return _obj_cache
+    objs: dict[str, object] = {}
+    try:
+        from pycaw.utils import AudioUtilities
+
+        for dev in AudioUtilities.GetAllDevices():
+            objs[getattr(dev, "id", "") or ""] = dev
+    except Exception:  # noqa: BLE001
+        return _obj_cache
+    _obj_cache = objs
+    _obj_ts = now
+    return _obj_cache
+
+
+def _find_device(device_id: Optional[str]):
+    return _device_objects().get(device_id)
 
 
 def _default_capture():

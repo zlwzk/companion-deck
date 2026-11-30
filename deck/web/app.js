@@ -22,10 +22,43 @@
   var activeCatIdx = null;
   var ws = null;
   var wsRetry = 0;
+  var connState = "connecting"; // connected | reconnecting | disconnected
+  var fallbackTimer = null;
+  var reconnectTimer = null;
   var seeking = false;
   var soundKeyword = "";
 
+  // 收藏 / 最近播放（本地持久化，不经过服务端）
+  var favs = loadJSON("cd_favs", []);
+  var recent = loadJSON("cd_recent", []);
+
   var $ = function (id) { return document.getElementById(id); };
+
+  function loadJSON(key, fallback) {
+    try {
+      var v = localStorage.getItem(key);
+      return v ? JSON.parse(v) : fallback;
+    } catch (e) { return fallback; }
+  }
+
+  function saveJSON(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* ignore */ }
+  }
+
+  function isFav(id) { return favs.indexOf(id) >= 0; }
+
+  function toggleFav(id) {
+    var i = favs.indexOf(id);
+    if (i >= 0) favs.splice(i, 1); else favs.unshift(id);
+    saveJSON("cd_favs", favs);
+  }
+
+  function pushRecent(id, name) {
+    recent = recent.filter(function (r) { return r.id !== id; });
+    recent.unshift({ id: id, name: name });
+    if (recent.length > 12) recent = recent.slice(0, 12);
+    saveJSON("cd_recent", recent);
+  }
 
   function headers(extra) {
     var h = Object.assign({ "Content-Type": "application/json" }, extra || {});
@@ -265,8 +298,52 @@
     sounds.forEach(function (s) { wrap.appendChild(makeSoundButton(s, pbIdx)); });
   }
 
+  /* ---------- 收藏 / 最近播放快捷行 ---------- */
+  function quickChip(id, name) {
+    var b = document.createElement("button");
+    b.className = "chip quick-chip";
+    b.textContent = name;
+    b.addEventListener("click", function () { playSound(id, name); });
+    return b;
+  }
+
+  function renderQuickRows() {
+    renderRecentRow();
+    renderFavRow();
+  }
+
+  function renderRecentRow() {
+    var wrap = $("recentRow");
+    wrap.innerHTML = "";
+    if (!recent.length) { wrap.classList.add("hidden"); return; }
+    wrap.classList.remove("hidden");
+    var label = document.createElement("span");
+    label.className = "quick-label";
+    label.textContent = "🕘 最近";
+    wrap.appendChild(label);
+    recent.forEach(function (r) { wrap.appendChild(quickChip(r.id, r.name)); });
+  }
+
+  function renderFavRow() {
+    var wrap = $("favRow");
+    wrap.innerHTML = "";
+    if (!favs.length) { wrap.classList.add("hidden"); return; }
+    wrap.classList.remove("hidden");
+    var label = document.createElement("span");
+    label.className = "quick-label";
+    label.textContent = "⭐ 收藏";
+    wrap.appendChild(label);
+    var all = (state && state.sounds) || [];
+    favs.forEach(function (id) {
+      var s = all.find(function (x) { return x.id === id; });
+      wrap.appendChild(quickChip(id, s ? s.name : id));
+    });
+  }
+
   /* ---------- 点播声音：乐观更新页头 + 滚动到顶部 ---------- */
   function playSound(id, name) {
+    pushRecent(id, name);
+    renderQuickRows();
     if (state) {
       state.playback = Object.assign({}, state.playback, {
         status: "playing",
@@ -288,6 +365,17 @@
     if (s.index != null && s.index === playingIdx) btn.classList.add("playing");
     btn.textContent = s.name;
     if (s.category) btn.title = s.category;
+    var star = document.createElement("span");
+    star.className = "fav-star" + (isFav(s.id) ? " on" : "");
+    star.textContent = "★";
+    star.title = "收藏 / 取消收藏";
+    star.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      toggleFav(s.id);
+      star.classList.toggle("on");
+      renderQuickRows();
+    });
+    btn.appendChild(star);
     btn.addEventListener("click", function () { playSound(s.id, s.name); });
     return btn;
   }
@@ -388,19 +476,30 @@
     renderCategories();
     renderSounds();
     renderTracks();
-    var ok = state.adapter_available;
-    $("statusDot").className = "dot " + (ok ? "ok" : "err");
-    $("connText").textContent = ok ? "已连接" : (state.adapter ? "目标离线" : "无适配器");
+    renderQuickRows();
+    renderConn();
     $("verTag").textContent = state.version ? "v" + state.version : "";
     renderPttDot();
     $("btnQr").classList.toggle("hidden", !uiPref("show_qr_button", true));
-    if (state.adapter && !ok) showError(new Error("目标软件（" + state.adapter_display + "）当前不可用，请确认它正在运行"));
+  }
+
+  /* 服务端连接状态：与「目标软件是否在线」分开显示，避免互相覆盖 */
+  function renderConn() {
+    var dot = $("statusDot");
+    var txt = $("connText");
+    if (connState === "connected") {
+      dot.className = "dot ok";
+      txt.textContent = "已连接";
+    } else if (connState === "reconnecting") {
+      dot.className = "dot warn";
+      txt.textContent = "重连中…";
+    } else {
+      dot.className = "dot err";
+      txt.textContent = "已断开";
+    }
   }
 
   function renderLight() {
-    var ok = state.adapter_available;
-    $("statusDot").className = "dot " + (ok ? "ok" : "err");
-    $("connText").textContent = ok ? "已连接" : (state.adapter ? "目标离线" : "无适配器");
     renderPttDot();
     renderNowPlaying();
     renderVolumeLight();
@@ -427,13 +526,13 @@
     bar.style.width = pct + "%";
   }
 
-  function refresh() {
+  function refresh(silent) {
     return api("/api/state").then(function (s) {
       state = s;
       render();
       return loadTracks();
     }).catch(function (e) {
-      if (e.message !== "unauthorized") showError(e);
+      if (e.message !== "unauthorized" && !silent) showError(e);
     });
   }
 
@@ -678,12 +777,19 @@
     addr.textContent = "地址：" + url;
   }
 
-  /* ---------- WebSocket ---------- */
+  /* ---------- WebSocket：自动重连 + 断线兜底轮询 ---------- */
   function connectWs() {
     if (!token) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     try { if (ws) ws.close(); } catch (e) { /* ignore */ }
     var proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(proto + "://" + location.host + "/ws?token=" + encodeURIComponent(token));
+    ws.onopen = function () {
+      wsRetry = 0;
+      setConnState("connected");
+      stopFallbackPoll();
+      refresh(); // 重连成功后补一次全量同步，补齐列表/分类/偏好
+    };
     ws.onmessage = function (ev) {
       try {
         var s = JSON.parse(ev.data);
@@ -710,12 +816,42 @@
         renderLight();
       } catch (e) { /* ignore */ }
     };
+    ws.onerror = function () { /* onclose 会统一触发重连 */ };
     ws.onclose = function () {
       wsRetry++;
-      setTimeout(function () { if (token) connectWs(); }, Math.min(10000, 1000 * wsRetry));
+      scheduleReconnect();
+      startFallbackPoll();
     };
-    ws.onopen = function () { wsRetry = 0; };
   }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    setConnState("reconnecting");
+    var backoff = Math.min(15000, 800 * Math.pow(2, Math.min(wsRetry, 5)));
+    var jitter = Math.random() * 500;
+    reconnectTimer = setTimeout(function () { connectWs(); }, backoff + jitter);
+  }
+
+  function startFallbackPoll() {
+    if (fallbackTimer) return;
+    fallbackTimer = setInterval(function () { refresh(true); }, 3000);
+  }
+
+  function stopFallbackPoll() {
+    if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; }
+  }
+
+  function setConnState(next) {
+    if (connState === next) return;
+    connState = next;
+    renderConn();
+  }
+
+  // 网络恢复 / 页面回到前台时主动重连
+  window.addEventListener("online", function () { connectWs(); });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) connectWs();
+  });
 
   /* ---------- 令牌与错误 ---------- */
   function showTokenModal() {
@@ -731,9 +867,6 @@
 
   function showError(err) {
     var msg = (err && err.message) ? err.message : "操作失败";
-    var dot = $("statusDot");
-    dot.className = "dot err";
-    $("connText").textContent = "错误";
     toast(msg, "err");
     console.error("[CompanionDeck]", err);
   }
@@ -745,7 +878,8 @@
     localStorage.setItem(TOKEN_KEY, t);
     hideTokenModal();
     loadVersion();
-    refresh().then(connectWs);
+    refresh();
+    connectWs();
   });
 
   /* ---------- 版本信息 ---------- */
@@ -777,5 +911,6 @@
 
   bindActions();
   loadVersion();
-  refresh().then(connectWs);
+  refresh();
+  connectWs();
 })();

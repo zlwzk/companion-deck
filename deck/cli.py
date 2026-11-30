@@ -259,7 +259,12 @@ def main() -> None:
 
     listen_sock, _ = _make_listen_socket(host, port)
     server_app.start_ptt_monitor()  # PTT 自动按键监控（enabled=false 时线程空转，无开销）
-    config = uvicorn.Config(app, log_level="warning")
+    config = uvicorn.Config(
+        app,
+        log_level="warning",
+        ws_ping_interval=15.0,
+        ws_ping_timeout=20.0,
+    )
     server = uvicorn.Server(config)
     server.run(sockets=[listen_sock])
 

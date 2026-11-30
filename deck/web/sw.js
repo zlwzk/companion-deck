@@ -1,6 +1,6 @@
 // CompanionDeck Service Worker —— 缓存静态资源以支持离线打开与 PWA 安装
 // 版本升级时 CACHE_NAME 递增，activate 阶段会清掉旧缓存。
-const CACHE_NAME = "companiondeck-v5";
+const CACHE_NAME = "companiondeck-v6";
 const ASSETS = ["/", "/static/style.css", "/static/app.js", "/static/icon.svg", "/static/icon-192.png", "/static/icon-512.png", "/manifest.json"];
 
 self.addEventListener("install", (event) => {

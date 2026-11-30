@@ -123,6 +123,22 @@ class OfflineAdapter(BaseAdapter):
         raise AssertionError("离线适配器不应被调用")
 
 
+class FlakyAdapter(BaseAdapter):
+    """按预设结果交替返回在线/离线，用于验证在线状态迟滞。"""
+
+    name = "flaky"
+    display_name = "抖动桩"
+    description = ""
+    capabilities = {"state"}
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.results = []
+
+    def available(self):
+        return self.results.pop(0) if self.results else True
+
+
 @pytest.fixture()
 def cfg():
     return {
@@ -337,3 +353,25 @@ def test_manifest_and_sw(client):
     assert r.status_code == 200
     r = client.get("/sw.js")
     assert r.status_code == 200
+
+
+# ---------- 在线状态迟滞与连接韧性 ----------
+
+def test_availability_hysteresis():
+    flaky = FlakyAdapter()
+    srv = ServerApp({"auth": {"enabled": False}}, adapters_override=[flaky])
+    srv._avail_ttl = 0  # 测试中绕过短缓存，强制每次重新探测
+    assert srv._available(flaky) is True  # 初始成功 → 在线
+    flaky.results = [False, False]
+    assert srv._available(flaky) is True  # 第一次失败不翻转
+    assert srv._available(flaky) is True  # 第二次失败仍维持在线
+    flaky.results = [False]
+    assert srv._available(flaky) is False  # 连续三次失败才判离线
+    flaky.results = [True]
+    assert srv._available(flaky) is True   # 单次成功立即恢复在线
+
+
+def test_live_snapshot_carries_availability():
+    srv = ServerApp({"auth": {"enabled": False}}, adapters_override=[StubAdapter])
+    snap = srv._live_snapshot()
+    assert snap["adapter_available"] is True
