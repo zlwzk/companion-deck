@@ -3,7 +3,19 @@
   "use strict";
 
   var TOKEN_KEY = "companiondeck_token";
-  var token = localStorage.getItem(TOKEN_KEY) || "";
+  var token = "";
+
+  // 优先取 URL 上携带的口令（扫码/分享链接自带），其次用本地记住的口令
+  var urlParams = new URLSearchParams(location.search);
+  var urlToken = urlParams.get("token");
+  if (urlToken) {
+    token = urlToken;
+    localStorage.setItem(TOKEN_KEY, token);
+    // 口令落地后从地址栏移除，避免外泄与重复粘贴
+    history.replaceState(null, "", location.pathname);
+  } else {
+    token = localStorage.getItem(TOKEN_KEY) || "";
+  }
   var state = null;
   var tracks = [];
   var categories = [];
@@ -662,8 +674,10 @@
 
   /* ---------- 令牌与错误 ---------- */
   function showTokenModal() {
+    var input = $("tokenInput");
+    if (token && !input.value) input.value = token;
     $("tokenModal").classList.remove("hidden");
-    $("tokenInput").focus();
+    input.focus();
   }
 
   function hideTokenModal() {

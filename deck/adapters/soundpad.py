@@ -111,22 +111,51 @@ class SoundpadAdapter(BaseAdapter):
             info.position_ms = int(position)
         if duration and duration.isdigit():
             info.duration_ms = int(duration)
-        # 尝试从元数据映射里补当前声音信息：Soundpad 没有"当前 index"命令，
-        # 只能依据 position 与 GetSoundlist 的 duration 字段做模糊匹配。
+        # 刷新元数据缓存（内部自带 5 秒节流），再据此补当前声音信息
+        self._refresh_cache()
         self._enrich_playback(info)
         return info
 
-    def _enrich_playback(self, info: PlaybackInfo) -> None:
-        """根据时长与播放次数为 PlaybackInfo 补充当前声音元数据（尽力而为）。"""
+    def _current_title(self) -> Optional[str]:
+        """从主窗口标题解析当前声音名。
+
+        实测格式：播放/暂停时 `II  Soundpad - 声音标题`，停止时纯 `Soundpad`。
+        """
+        raw = self._cmd("GetTitleText()")
+        if not raw:
+            return None
+        text = raw.strip()
+        if " - " in text:
+            text = text.rsplit(" - ", 1)[1].strip()
+        else:
+            text = text.replace("Soundpad", "").strip()
+        return text or None
+
+    def _match_meta(self, name: str) -> Optional[dict]:
+        """按标题 → 标签 → 名称精确匹配，再退化为包含匹配。"""
+        if not name or not self._meta_map:
+            return None
+    # 精确匹配
+        for field in ("title", "tag", "name"):
+            for meta in self._meta_map.values():
+                if meta.get(field) and meta[field] == name:
+                    return meta
+        # 包含匹配
+        for meta in self._meta_map.values():
+            cand = meta.get("title") or meta.get("name") or ""
+            if cand and (name in cand or cand in name):
+                return meta
+        return None
+
+    def _heuristic_match(self, info: PlaybackInfo) -> Optional[dict]:
+        """兜底：时长最接近且播放次数最高的项（仅在标题不可用时使用）。"""
         if not self._meta_map:
-            return
-        # 选播放次数最高且时长最接近的项作为候选
+            return None
         best: Optional[dict] = None
         best_score: tuple = (-1, 0)
-        for idx, meta in self._meta_map.items():
+        for meta in self._meta_map.values():
             dur = meta.get("duration_sec")
             play_count = meta.get("play_count") or 0
-            # 优先匹配时长（秒级），否则回退到播放次数
             dur_match = 0
             if dur and info.duration_ms > 0 and abs(dur * 1000 - info.duration_ms) < 1500:
                 dur_match = 1
@@ -134,13 +163,28 @@ class SoundpadAdapter(BaseAdapter):
             if score > best_score:
                 best_score = score
                 best = meta
-        if best:
-            info.index = best.get("index")
-            info.artist = best.get("artist")
-            info.title = best.get("title")
-            info.play_count = best.get("play_count")
-            # 标题优先于文件名
-            name = best.get("title") or best.get("name")
+        return best
+
+    def _enrich_playback(self, info: PlaybackInfo) -> None:
+        """补全当前声音元数据：优先主窗口标题精确匹配，时长启发式仅作兜底。"""
+        if info.status == "stopped":
+            # 停止时不保留上一条声音的残留信息
+            info.index = None
+            info.artist = None
+            info.title = None
+            info.track_name = None
+            info.play_count = None
+            return
+
+        matched = self._match_meta(self._current_title())
+        if matched is None:
+            matched = self._heuristic_match(info)
+        if matched:
+            info.index = matched.get("index")
+            info.artist = matched.get("artist")
+            info.title = matched.get("title")
+            info.play_count = matched.get("play_count")
+            name = matched.get("title") or matched.get("name")
             if name:
                 info.track_name = name
 
@@ -185,6 +229,7 @@ class SoundpadAdapter(BaseAdapter):
             "name": t.name,
             "title": t.title,
             "artist": t.artist,
+            "tag": t.tag,
             "play_count": t.play_count or 0,
             "duration": t.duration,
             "duration_sec": SoundpadAdapter._parse_duration(t.duration),

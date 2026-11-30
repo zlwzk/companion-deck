@@ -1,6 +1,7 @@
 """Soundpad 适配器测试：分类树解析、声音列表、容错回退。"""
 
 from deck.adapters.soundpad import SoundpadAdapter
+from deck.core.models import PlaybackInfo
 
 
 def _adapter() -> SoundpadAdapter:
@@ -161,3 +162,68 @@ def test_parse_duration_invalid():
     assert SoundpadAdapter._parse_duration(None) is None
     assert SoundpadAdapter._parse_duration("") is None
     assert SoundpadAdapter._parse_duration("abc") is None
+
+
+# ---------- 当前声音标题匹配（GetTitleText） ----------
+
+def test_enrich_from_title_exact_match(monkeypatch):
+    ad = _adapter()
+    ad._meta_map = {
+        181: {
+            "index": 181, "name": "悬疑哈基米", "title": "悬疑哈基米",
+            "artist": None, "tag": "悬疑哈基米", "play_count": 0,
+            "duration": "0:26", "duration_sec": 26.0,
+        }
+    }
+
+    def fake_cmd(command, timeout=2.0):
+        if command == "GetTitleText()":
+            return "II  Soundpad - 悬疑哈基米"
+        return "PLAYING"
+
+    monkeypatch.setattr(ad, "_cmd", fake_cmd)
+    info = PlaybackInfo(status="playing", duration_ms=26000)
+    ad._enrich_playback(info)
+    assert info.track_name == "悬疑哈基米"
+    assert info.title == "悬疑哈基米"
+    assert info.index == 181
+
+
+def test_enrich_title_fallback_to_heuristic(monkeypatch):
+    ad = _adapter()
+    ad._meta_map = {
+        7: {"index": 7, "name": "csgo online", "title": "csgo online", "artist": None,
+            "tag": None, "play_count": 0, "duration": "2:57", "duration_sec": 177.0}
+    }
+
+    def fake_cmd(command, timeout=2.0):
+        if command == "GetTitleText()":
+            return None  # 标题不可用，走时长兜底
+        return "PLAYING"
+
+    monkeypatch.setattr(ad, "_cmd", fake_cmd)
+    info = PlaybackInfo(status="playing", duration_ms=177000)
+    ad._enrich_playback(info)
+    assert info.track_name == "csgo online"
+
+
+def test_enrich_stopped_clears_stale(monkeypatch):
+    ad = _adapter()
+    ad._meta_map = {1: {"index": 1, "name": "旧", "title": "旧", "artist": None,
+                         "tag": None, "play_count": 0, "duration": "0:06", "duration_sec": 6.0}}
+    monkeypatch.setattr(ad, "_cmd", lambda c, timeout=2.0: "STOPPED")
+    info = PlaybackInfo(status="stopped", track_name="旧声音", index=1, title="旧")
+    ad._enrich_playback(info)
+    assert info.track_name is None
+    assert info.index is None
+    assert info.title is None
+
+
+def test_current_title_parse(monkeypatch):
+    ad = _adapter()
+    monkeypatch.setattr(ad, "_cmd", lambda c, timeout=2.0: "II  Soundpad - 悬疑哈基米")
+    assert ad._current_title() == "悬疑哈基米"
+    monkeypatch.setattr(ad, "_cmd", lambda c, timeout=2.0: "Soundpad")
+    assert ad._current_title() is None
+    monkeypatch.setattr(ad, "_cmd", lambda c, timeout=2.0: None)
+    assert ad._current_title() is None

@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import threading
 import time
 
 PIPE_NAME = r"\\.\pipe\sp_remote_control"
+
+# 串行化对命名管道的访问：轮询与点播并发时避免命令/响应交叉错乱
+_PIPE_LOCK = threading.Lock()
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -69,15 +73,16 @@ def _read_response(handle, timeout: float = 2.0) -> str | None:
 
 def send(command: str, timeout: float = 2.0) -> str | None:
     """发送一条命令并返回响应文本；无法连接（Soundpad 未运行）时返回 None。"""
-    handle = _connect()
-    if handle is None:
-        return None
-
-    try:
-        payload = command.encode("utf-8")
-        written = wt.DWORD(0)
-        if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None):
+    with _PIPE_LOCK:
+        handle = _connect()
+        if handle is None:
             return None
-        return _read_response(handle, timeout)
-    finally:
-        _k32.CloseHandle(handle)
+
+        try:
+            payload = command.encode("utf-8")
+            written = wt.DWORD(0)
+            if not _k32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None):
+                return None
+            return _read_response(handle, timeout)
+        finally:
+            _k32.CloseHandle(handle)
