@@ -60,6 +60,19 @@
     saveJSON("cd_recent", recent);
   }
 
+  /* ---------- 渲染去重：内容没变就不重建 DOM，消除高频快照导致的整块闪烁 ---------- */
+  var lastSig = {};
+  function changed(key, val) {
+    var s = JSON.stringify(val);
+    if (lastSig[key] === s) return false;
+    lastSig[key] = s;
+    return true;
+  }
+
+  function setText(el, txt) {
+    if (el && el.textContent !== txt) el.textContent = txt;
+  }
+
   function headers(extra) {
     var h = Object.assign({ "Content-Type": "application/json" }, extra || {});
     if (token) h["Authorization"] = "Bearer " + token;
@@ -113,6 +126,9 @@
 
   /* ---------- 适配器 / 传输 / 音量 ---------- */
   function renderAdapterSelect() {
+    if (!changed("adapters", [state.adapter, (state.adapters || []).map(function (a) {
+      return a.name + "|" + a.available;
+    })])) return;
     var sel = $("adapterSelect");
     sel.innerHTML = "";
     (state.adapters || []).forEach(function (a) {
@@ -123,7 +139,7 @@
     });
     sel.value = state.adapter || "";
     var active = (state.adapters || []).find(function (a) { return a.name === state.adapter; });
-    $("adapterDesc").textContent = active ? active.description : "";
+    setText($("adapterDesc"), active ? active.description : "");
   }
 
   function activeAdapter() {
@@ -166,9 +182,11 @@
     $("volumeSlider").classList.toggle("hidden", !canRead);
     $("volumeLabel").classList.toggle("hidden", !canRead);
     if (canRead) {
-      $("volumeSlider").value = state.volume;
-      $("volumeLabel").textContent = state.muted ? "静音" : state.volume + "%";
-      $("btnMute").textContent = state.muted ? "🔇" : "🔊";
+      var slider = $("volumeSlider");
+      // 拖动中不被全量刷新打断（与 renderVolumeLight 一致）
+      if (document.activeElement !== slider) slider.value = state.volume;
+      setText($("volumeLabel"), state.muted ? "静音" : state.volume + "%");
+      setText($("btnMute"), state.muted ? "🔇" : "🔊");
     }
   }
 
@@ -178,17 +196,18 @@
     $("npCard").classList.toggle("hidden", !hasInfo);
     if (!hasInfo) return;
     var statusText = { playing: "正在播放", paused: "已暂停", stopped: "已停止" }[pb.status] || pb.status;
-    $("npStatus").textContent = statusText;
-    $("npTitle").textContent = pb.track_name || (state.adapter_display || "") + " · " + statusText;
+    setText($("npStatus"), statusText);
+    setText($("npTitle"), pb.track_name || (state.adapter_display || "") + " · " + statusText);
     var meta = [];
     if (pb.artist) meta.push(pb.artist);
     if (pb.title && pb.title !== pb.track_name) meta.push(pb.title);
     if (typeof pb.play_count === "number") meta.push("播放 " + pb.play_count + " 次");
-    $("npMeta").textContent = meta.join(" · ");
+    setText($("npMeta"), meta.join(" · "));
     var pct = pb.duration_ms > 0 ? Math.min(100, (pb.position_ms / pb.duration_ms) * 100) : 0;
-    if (!seeking) $("progressBar").style.width = pct + "%";
-    $("timeInfo").textContent = fmtTime(pb.position_ms) + " / " + fmtTime(pb.duration_ms);
-    $("btnPlay").textContent = pb.status === "playing" ? "⏸" : "▶";
+    var w = pct.toFixed(2) + "%";
+    if (!seeking && $("progressBar").style.width !== w) $("progressBar").style.width = w;
+    setText($("timeInfo"), fmtTime(pb.position_ms) + " / " + fmtTime(pb.duration_ms));
+    setText($("btnPlay"), pb.status === "playing" ? "⏸" : "▶");
     // 进度跳转能力门控
     var canSeek = activeCaps().indexOf("seek") >= 0;
     $("progressTrack").classList.toggle("no-seek", !canSeek);
@@ -198,6 +217,7 @@
     var row = $("profileRow");
     if (!state.profiles || !state.profiles.length) { row.classList.add("hidden"); row.innerHTML = ""; return; }
     row.classList.remove("hidden");
+    if (!changed("profiles", [state.profile, state.profiles])) return;
     row.innerHTML = "";
     state.profiles.forEach(function (name) {
       var chip = document.createElement("button");
@@ -219,13 +239,16 @@
     categories = state.categories || [];
     if (!categories.length) { card.classList.add("hidden"); return; }
     card.classList.remove("hidden");
-    var tabsEl = $("catTabs");
-    tabsEl.innerHTML = "";
-
     if (activeCatIdx === null || !categories.find(function (c) { return c.index === activeCatIdx; })) {
       var first = categories.find(function (c) { return !c.hidden; }) || categories[0];
       activeCatIdx = first ? first.index : null;
     }
+    // Tab 内容没变就不重建，避免每次全量状态刷新时整排 Tab 闪烁
+    if (!changed("cats", [activeCatIdx, categories.map(function (c) {
+      return c.index + "|" + c.name + "|" + c.hidden + "|" + (c.sounds ? c.sounds.length : 0);
+    })])) return;
+    var tabsEl = $("catTabs");
+    tabsEl.innerHTML = "";
     categories.forEach(function (c) {
       var tab = document.createElement("button");
       tab.className = "cat-tab" + (c.index === activeCatIdx ? " active" : "") + (c.hidden ? " hidden-cat" : "");
@@ -261,18 +284,19 @@
     card.classList.remove("hidden");
     var sounds = state.sounds || [];
     var pbIdx = (state.playback || {}).index;
-    var wrap = $("soundsWrap");
-    wrap.innerHTML = "";
 
-    var inCategory = categories.length && currentCategory();
-    if (inCategory) {
-      var cur = currentCategory();
-      sounds = sounds.filter(function (s) {
+    // 先算出要展示的按钮数据，再决定是否重建 DOM
+    var items = [];
+    var cur = categories.length ? currentCategory() : null;
+    if (cur) {
+      var inCat = sounds.filter(function (s) {
         return s.category_index === cur.index || s.category === cur.name;
       });
-      if (!sounds.length && cur.sounds && cur.sounds.length) {
-        cur.sounds.forEach(function (t, i) {
-          var btn = makeSoundButton({
+      if (inCat.length) {
+        items = inCat.filter(matchSound);
+      } else if (cur.sounds && cur.sounds.length) {
+        items = cur.sounds.map(function (t, i) {
+          return {
             id: "cat" + cur.index + "-" + (t.index || i),
             name: t.title || t.name,
             category: cur.name,
@@ -280,22 +304,27 @@
             position_in_category: i + 1,
             index: t.index,
             kind: "category_sound",
-          }, pbIdx);
-          wrap.appendChild(btn);
+          };
         });
-        return;
       }
+    } else {
+      items = sounds.filter(matchSound);
     }
 
-    sounds = sounds.filter(matchSound);
-    if (!sounds.length) {
+    // 内容签名没变就跳过重建：0.5s 快照不再整块闪烁，按钮按压态/滚动位置也不丢
+    if (!changed("sounds", [activeCatIdx, soundKeyword, pbIdx, favs,
+      items.map(function (s) { return s.id + "|" + s.name + "|" + s.index; })])) return;
+
+    var wrap = $("soundsWrap");
+    wrap.innerHTML = "";
+    if (!items.length) {
       var empty = document.createElement("div");
       empty.className = "hint";
       empty.textContent = soundKeyword ? "（没有匹配的声音）" : "（当前分类没有声音）";
       wrap.appendChild(empty);
       return;
     }
-    sounds.forEach(function (s) { wrap.appendChild(makeSoundButton(s, pbIdx)); });
+    items.forEach(function (s) { wrap.appendChild(makeSoundButton(s, pbIdx)); });
   }
 
   /* ---------- 收藏 / 最近播放快捷行 ---------- */
@@ -314,9 +343,10 @@
 
   function renderRecentRow() {
     var wrap = $("recentRow");
-    wrap.innerHTML = "";
-    if (!recent.length) { wrap.classList.add("hidden"); return; }
+    if (!recent.length) { wrap.classList.add("hidden"); wrap.innerHTML = ""; return; }
     wrap.classList.remove("hidden");
+    if (!changed("recent", recent.map(function (r) { return r.id + "|" + r.name; }))) return;
+    wrap.innerHTML = "";
     var label = document.createElement("span");
     label.className = "quick-label";
     label.textContent = "🕘 最近";
@@ -326,18 +356,20 @@
 
   function renderFavRow() {
     var wrap = $("favRow");
-    wrap.innerHTML = "";
-    if (!favs.length) { wrap.classList.add("hidden"); return; }
+    if (!favs.length) { wrap.classList.add("hidden"); wrap.innerHTML = ""; return; }
     wrap.classList.remove("hidden");
+    var all = (state && state.sounds) || [];
+    var entries = favs.map(function (id) {
+      var s = all.find(function (x) { return x.id === id; });
+      return { id: id, name: s ? s.name : id };
+    });
+    if (!changed("favs", entries.map(function (e) { return e.id + "|" + e.name; }))) return;
+    wrap.innerHTML = "";
     var label = document.createElement("span");
     label.className = "quick-label";
     label.textContent = "⭐ 收藏";
     wrap.appendChild(label);
-    var all = (state && state.sounds) || [];
-    favs.forEach(function (id) {
-      var s = all.find(function (x) { return x.id === id; });
-      wrap.appendChild(quickChip(id, s ? s.name : id));
-    });
+    entries.forEach(function (e) { wrap.appendChild(quickChip(e.id, e.name)); });
   }
 
   /* ---------- 点播声音：乐观更新页头 + 滚动到顶部 ---------- */
@@ -388,13 +420,14 @@
     card.classList.toggle("hidden", !canTracks);
     if (!canTracks) return;
     var kw = ($("trackFilter").value || "").trim().toLowerCase();
+    var pbIdx = (state.playback || {}).index;
+    if (!changed("tracks", [kw, pbIdx, tracks.map(function (t) { return t.index + "|" + t.name; })])) return;
     var list = $("trackList");
     list.innerHTML = "";
     var shown = 0;
     var filtered = tracks.filter(function (t) {
       return !kw || (t.name && t.name.toLowerCase().indexOf(kw) >= 0);
     });
-    var pbIdx = (state.playback || {}).index;
     if (kw) {
       filtered.forEach(function (t) {
         if (shown >= 300) return;
@@ -529,12 +562,19 @@
     }
   }
 
+  var shownPeak = 0;
+
   function renderMeter() {
     var bar = $("meterBar");
     if (!bar) return;
-    var peak = typeof state.meter_peak === "number" ? state.meter_peak : 0;
+    var peak = typeof state.meter_peak === "number" ? state.meter_peak : null;
+    // 读取失败时保持并缓慢衰减，避免电平条闪零；正常读数取「新值与余量」较大者，下落平滑
+    if (peak === null) peak = shownPeak * 0.6;
+    else peak = Math.max(peak, shownPeak * 0.5);
+    shownPeak = peak;
     var pct = Math.max(0, Math.min(100, peak * 100));
-    bar.style.width = pct + "%";
+    var w = pct.toFixed(1) + "%";
+    if (bar.style.width !== w) bar.style.width = w;
   }
 
   var connAutoShown = false;

@@ -51,8 +51,20 @@ def _setup_logging(console: bool) -> None:
             )
         except OSError:
             handler = logging.NullHandler()
+        # 原生崩溃（COM/驱动层访问违例）不会留 Python 异常，用 faulthandler 落盘备查
+        try:
+            import faulthandler
+
+            global _crash_file
+            _crash_file = open(log_dir / "crash.log", "a", encoding="utf-8")
+            faulthandler.enable(file=_crash_file)
+        except Exception:  # noqa: BLE001
+            pass
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root.addHandler(handler)
+
+
+_crash_file = None  # 保持 faulthandler 目标文件句柄存活
 
 
 def _port_in_use(port: int) -> bool:
@@ -233,6 +245,10 @@ def main() -> None:
         _alert(f"{__app_name__} 启动失败", f"无法监听端口 {port}：{e}")
         raise SystemExit(1)
     server_app.start_ptt_monitor()  # PTT 自动按键监控（enabled=false 时线程空转，无开销）
+    # 预热音频端点枚举（本机虚拟声卡驱动下首次枚举可达数秒），避免首个 state 请求阻塞
+    from deck import audio_meter
+
+    threading.Thread(target=audio_meter.list_devices, name="audio-warmup", daemon=True).start()
     config = uvicorn.Config(
         app,
         log_level="warning",
@@ -241,7 +257,11 @@ def main() -> None:
         ws_ping_timeout=20.0,
     )
     server = uvicorn.Server(config)
-    server.run(sockets=[listen_sock])
+    try:
+        server.run(sockets=[listen_sock])
+    except Exception:  # noqa: BLE001 无窗口模式下异常必须落日志，否则静默消失
+        logger.exception("服务主循环异常退出")
+        raise
 
 
 if __name__ == "__main__":
