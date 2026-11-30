@@ -20,13 +20,18 @@
       <div class="top-right">
         <span id="pttDot" class="dot ptt hidden" title="自动按键"></span>
         <button id="btnSettings" class="icon-btn" title="设置">⚙</button>
-        <button id="btnQr" class="icon-btn" title="扫码连接">▦</button>
+        <button id="btnQr" class="icon-btn" title="连接中心">▦</button>
         <span id="statusDot" class="dot" title="连接状态"></span>
         <span id="connText" class="conn-text">连接中…</span>
       </div>
     </header>
 
     <main>
+      <section id="offlineCard" class="card offline-card hidden">
+        <div class="offline-title">⚠ <span id="offlineName">目标软件</span> 未运行</div>
+        <div class="hint">请先在电脑上启动它，恢复在线后此提示会自动消失。</div>
+      </section>
+
       <section class="card">
         <label class="card-label">控制对象</label>
         <select id="adapterSelect" class="select"></select>
@@ -115,11 +120,22 @@
 
   <div id="qrModal" class="modal hidden">
     <div class="modal-box">
-      <h2>扫码连接</h2>
-      <p>用手机相机或扫码 App 扫描下方二维码，免输入地址与口令。</p>
+      <h2>连接中心</h2>
+      <p>手机相机扫码即连（已含口令）；也可复制下方对应通道的地址手动打开。</p>
       <div id="qrWrap" class="qr-wrap"></div>
       <div id="qrAddr" class="hint"></div>
-      <button id="btnQrCopy" class="btn-primary btn-ghost">复制地址</button>
+      <div id="connChannels" class="conn-channels"></div>
+      <div class="set-row">
+        <span class="set-key2">USB 直连</span>
+        <span id="usbStatus" class="set-info">检测中…</span>
+        <button id="btnUsbRetry" class="chip">重试</button>
+      </div>
+      <div class="set-row">
+        <span class="set-key2">口令</span>
+        <span id="connToken" class="set-info">--</span>
+        <button id="btnConnCopyToken" class="chip">复制</button>
+      </div>
+      <button id="btnQrCopy" class="btn-primary btn-ghost">复制扫码地址</button>
       <button id="btnQrClose" class="btn-primary">关闭</button>
     </div>
   </div>
@@ -127,19 +143,6 @@
   <div id="setModal" class="modal hidden">
     <div class="modal-box">
       <h2>设置</h2>
-      <div class="set-sec">
-        <div class="set-title">🔗 连接信息</div>
-        <div class="set-row">
-          <span class="set-key">地址</span>
-          <span id="setServerUrl" class="set-info">--</span>
-        </div>
-        <div class="set-row">
-          <span class="set-key">口令</span>
-          <span id="setToken" class="set-info">--</span>
-          <button id="btnCopyToken" class="chip">复制</button>
-        </div>
-        <div class="set-hint">地址与口令在同一 Wi-Fi / 热点 / USB 直连的设备上可用。</div>
-      </div>
       <div class="set-sec">
         <div class="set-title">🎙 游戏语音自动按键</div>
         <p class="set-hint">播放声音时自动按下游戏内的「按键说话」键，实现半自动语音播放。</p>

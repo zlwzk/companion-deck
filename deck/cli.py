@@ -1,12 +1,21 @@
-"""命令行入口：启动服务并打印访问信息（多通道直连）。"""
+"""启动入口：默认全静默（无控制台窗口，托盘驻留 + 自动打开网页控制台）。
+
+启动信息（通道地址 / 二维码 / 口令 / USB 状态）不再打印终端横幅，
+全部通过网页「连接中心」展示（GET /api/connection）。
+排错日志写入 exe 旁 logs/companiondeck.log；--console 可切回终端调试模式。
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import logging.handlers
 import os
 import socket
 import sys
 import threading
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Optional
@@ -18,48 +27,90 @@ from deck.autostart import disable as disable_autostart
 from deck.autostart import enable as enable_autostart
 from deck.autostart import is_enabled as autostart_enabled
 from deck.config import CONFIG_PATH, load as load_config
-from deck.lan import detect_public_ipv4, urls_by_channel
+from deck.paths import config_file
 from deck.server import ServerApp
 from deck.tray import is_supported as tray_supported
 
+logger = logging.getLogger("companiondeck")
+
+
+def _setup_logging(console: bool) -> None:
+    """console 模式输出终端；静默模式写滚动文件日志（无窗口 exe 的 stdout 为 None）。"""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    handler: logging.Handler
+    if console and sys.stdout is not None:
+        handler = logging.StreamHandler(sys.stdout)
+    else:
+        try:
+            log_dir = config_file().parent / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            handler = logging.handlers.RotatingFileHandler(
+                log_dir / "companiondeck.log",
+                maxBytes=1_000_000, backupCount=1, encoding="utf-8",
+            )
+        except OSError:
+            handler = logging.NullHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root.addHandler(handler)
+
 
 def _port_in_use(port: int) -> bool:
+    """用连接探测端口占用。
+
+    不能用 bind 探测：Windows 下若已有监听 socket 设置了 SO_REUSEADDR，
+    新 socket bind 同端口也会成功，导致误判空闲、双实例抢端口。
+    """
     try:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", port))
-            return False
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+            return True
     except OSError:
-        return True
+        return False
+
+
+def _is_own_instance(port: int) -> bool:
+    """探测占用端口的是否为本软件旧实例（单实例保护）。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        return data.get("app") == "CompanionDeck"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _alert(title: str, msg: str) -> None:
+    """无窗口模式下的错误提示：系统对话框（仅端口冲突等启动失败场景）。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, msg, title, 0x10)  # MB_ICONERROR
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    logger.error("%s: %s", title, msg)
 
 
 def _make_listen_socket(ipv4_host: str, port: int) -> tuple[socket.socket, str]:
-    """优先创建 IPv6 双栈监听 socket；失败回退 IPv4。"""
+    """优先创建 IPv6 双栈监听 socket；失败回退 IPv4。
+
+    Windows 下不设 SO_REUSEADDR：该选项在 Windows 语义中允许其他进程
+    抢占绑定同端口，会破坏单实例保护（POSIX 语义无此问题，保留以便快速重启）。
+    """
+    reuse = os.name != "nt"
     try:
         s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)  # 双栈
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if reuse:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("::", port))
         return s, "dual-stack"
     except OSError:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if reuse:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((ipv4_host, port))
         return s, "ipv4"
-
-
-def _print_qr_ascii(url: str) -> None:
-    """在终端打印 ASCII 二维码（仅当 qrcode 库可用时）。"""
-    try:
-        import qrcode  # type: ignore
-        from io import StringIO
-        qr = qrcode.QRCode(border=1, error_correction=qrcode.constants.ERROR_CORRECT_L)
-        qr.add_data(url)
-        qr.make(fit=True)
-        buf = StringIO()
-        qr.print_ascii(buf, invert=True)
-        print(buf.getvalue())
-    except Exception:  # noqa: BLE001
-        print("  （未安装 qrcode 库，跳过终端 ASCII 二维码）")
 
 
 def main() -> None:
@@ -69,29 +120,33 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="启动后不打开浏览器")
     parser.add_argument("--no-tray", action="store_true", help="不创建系统托盘图标")
     parser.add_argument("--usb", action="store_true",
-                        help="USB 直连：进入分步向导（自动检测 adb/插线/授权并桥接），手机访问 http://127.0.0.1:端口")
+                        help="加强 USB 直连自动桥接的重试次数（手机访问 http://127.0.0.1:端口）")
     parser.add_argument("--no-wizard", action="store_true",
-                        help="跳过启动连接向导（开机自启/无人值守场景），自动检测全部通道")
+                        help="兼容参数：交互向导已移除，启动一律自动检测")
+    parser.add_argument("--console", action="store_true",
+                        help="终端调试模式：日志输出到终端而非文件")
     parser.add_argument("--autostart", choices=["on", "off", "status"], default=None,
                         help="管理开机自启：on=启用 / off=禁用 / status=查询")
     parser.add_argument("--cwd", type=str, default=None, help="开机自启时的工作目录（仅与 autostart on 配合使用）")
     parser.add_argument("--config", type=str, default=None, help="指定配置文件路径（默认项目根目录 config.json）")
     args = parser.parse_args()
 
+    _setup_logging(console=args.console)
+
     # ---------- 开机自启子命令 ----------
     if args.autostart:
         from deck import autostart
         if args.autostart == "status":
-            print(f"[{__app_name__}] 开机自启：{'已启用' if autostart.is_enabled() else '未启用'}")
+            logger.info("开机自启：%s", "已启用" if autostart.is_enabled() else "未启用")
         elif args.autostart == "on":
             ok = autostart.enable(cwd=args.cwd, config_path=args.config)
-            print(f"[{__app_name__}] 启用开机自启：{'成功' if ok else '失败'}")
+            logger.info("启用开机自启：%s", "成功" if ok else "失败")
         else:
             ok = autostart.disable()
-            print(f"[{__app_name__}] 禁用开机自启：{'成功' if ok else '失败'}")
+            logger.info("禁用开机自启：%s", "成功" if ok else "失败")
         if args.autostart != "status":
             return
-        if args.autostart == "status" and not autostart.is_enabled():
+        if args.autostart == "status" and not autostart_enabled():
             return
 
     cfg = load_config(args.config)
@@ -103,134 +158,48 @@ def main() -> None:
     host = cfg["server"]["host"]
     port = int(cfg["server"]["port"])
 
+    # ---------- 单实例保护 ----------
     if _port_in_use(port):
-        print(f"[{__app_name__}] 端口 {port} 已被占用：可能是上一个实例仍在运行（请先关闭旧窗口），或其他程序占用。")
-        print(f"[{__app_name__}] 可临时换端口启动：python -m deck --port 8391")
+        if _is_own_instance(port):
+            logger.info("已有实例在端口 %s 运行，直接打开控制台", port)
+            if not args.no_browser:
+                webbrowser.open(f"http://127.0.0.1:{port}")
+            return
+        _alert(
+            f"{__app_name__} 启动失败",
+            f"端口 {port} 已被其他程序占用。\n可在 config.json 修改 server.port，"
+            f"或用 --port 8391 临时换端口启动。",
+        )
         raise SystemExit(1)
 
     config_path = Path(args.config) if args.config else CONFIG_PATH
     server_app = ServerApp(cfg, config_path=config_path)
     app = server_app.app
 
-    token = server_app._get_token()
-    active = server_app.registry.active
-    soundpad_online = "未知"
-    if active is not None:
-        try:
-            soundpad_online = "在线" if active.available() else "未运行/不可用"
-        except Exception:  # noqa: BLE001
-            soundpad_online = "未知"
+    # ---------- USB 直连：后台自动桥接（结果在网页连接中心展示） ----------
+    def _auto_bridge() -> None:
+        from deck import adb
 
-    channels = urls_by_channel(port)
-
-    def _add_usb_channel() -> None:
-        channels.append(
-            {"channel": "USB 直连", "url": f"http://127.0.0.1:{port}",
-             "hint": "手机浏览器直接打开（流量走数据线）"}
-        )
-
-    # ---------- 连接方式选择 / USB 直连 ----------
-    usb_ok = False
-    usb_msg = ""
-    attempted_usb = False  # 用户明确尝试过 USB/修复（汇总区展示结果）
-    focus: Optional[str] = None  # 向导特别突出的通道（决定二维码指向）
-    interactive = sys.stdin.isatty()
-
-    def _try_auto_bridge() -> None:
-        """智能模式：adb 可用时自动桥接（带重试，覆盖手机刚插上枚举慢的情况）。"""
-        nonlocal usb_ok, usb_msg, focus
-        import deck.adb as _adb
-        if not _adb.adb_path():
+        server_app.usb_status["attempted"] = True
+        if not adb.adb_path():
+            server_app.usb_status["msg"] = "未找到 adb（不影响 Wi-Fi/热点连接）"
             return
-        usb_ok, usb_msg = _adb.reverse_with_retry(port, attempts=3, delay=1.5)
-        if usb_ok:
-            _add_usb_channel()
-            focus = "USB 直连"
+        attempts = 5 if args.usb else 3
+        ok, msg = adb.reverse_with_retry(port, attempts=attempts, delay=1.5)
+        server_app.usb_status.update({"ok": ok, "msg": msg})
+        logger.info("USB 直连自动桥接：%s（%s）", "成功" if ok else "未成功", msg)
 
-    if args.usb:
-        from deck.wizard import run_usb_wizard
-        usb_ok, usb_msg = run_usb_wizard(port, interactive=interactive)
-        attempted_usb = True
-        if usb_ok:
-            _add_usb_channel()
-            focus = "USB 直连"
-    elif args.no_wizard or not interactive:
-        _try_auto_bridge()
-    else:
-        from deck.wizard import run_repair_wizard, run_usb_wizard, show_menu
-        choice = show_menu()
-        if choice == "usb":
-            usb_ok, usb_msg = run_usb_wizard(port, interactive=True)
-            attempted_usb = True
-            if usb_ok:
-                _add_usb_channel()
-                focus = "USB 直连"
-        elif choice == "repair":
-            usb_ok, usb_msg = run_repair_wizard(port, interactive=True)
-            attempted_usb = True
-            if usb_ok:
-                _add_usb_channel()
-                focus = "USB 直连"
-        elif choice is None:
-            _try_auto_bridge()
-        else:
-            focus = choice  # 电脑热点 / 局域网
+    threading.Thread(target=_auto_bridge, name="usb-bridge", daemon=True).start()
 
-    # 二维码首选地址：向导所选通道 > 直连链路（热点/USB） > 局域网
-    qr_channel = None
-    if focus:
-        qr_channel = next((c for c in channels if c["channel"] == focus), None)
-    if qr_channel is None:
-        direct = next((c for c in channels if c["channel"] in ("电脑热点", "USB 直连")), None)
-        qr_channel = direct or next((c for c in channels if c["channel"] == "局域网"), None)
-    lan_url = qr_channel["url"] if qr_channel else None
-    qr_url = f"{lan_url}?token={token}" if lan_url and token else (lan_url or f"http://127.0.0.1:{port}")
+    # ---------- 启动信息（写日志；网页连接中心为准） ----------
+    info = server_app._connection_info()
+    logger.info("%s v%s 启动，端口 %s", __app_name__, __version__, port)
+    for ch in info["channels"]:
+        logger.info("通道 %s: %s（%s）", ch["channel"], ch["url"], ch["hint"])
+    if info["token"]:
+        logger.info("访问口令已启用（见网页连接中心）")
 
-    print("=" * 60)
-    print(f"  {__app_name__} v{__version__}  伴侣操控台（局域网直连）")
-    print("=" * 60)
-    print(f"  本机访问   : http://127.0.0.1:{port}")
-    for ch in channels:
-        marker = "★" if qr_channel and ch["url"] == qr_channel["url"] else " "
-        print(f"  {marker} {ch['channel']} : {ch['url']}   （{ch['hint']}）")
-    if token:
-        print(f"  访问口令   : {token}")
-        print(f"  扫码直连   : {qr_url}  （手机相机扫码即可，免输入地址与口令）")
-    else:
-        print("  访问口令   : 已关闭（auth.enabled = false）")
-    print(f"  当前适配器 : {active.display_name if active else '无'}（{soundpad_online}）")
-    if attempted_usb:
-        state = "✔ " + usb_msg if usb_ok else "✘ " + usb_msg
-        print(f"  USB 直连   : {state}")
-    autostart_state = "已启用" if autostart_enabled() else "未启用"
-    tray_state = "已启用" if (tray_supported() and not args.no_tray) else "未启用"
-    print(f"  系统托盘   : {tray_state}")
-    print(f"  开机自启   : {autostart_state}（用 --autostart on/off 切换）")
-    print("=" * 60)
-
-    if not channels:
-        print("[提示] 未检测到局域网/热点地址，本机访问仍可用；")
-        print("        如需手机控制，请检查网络连接（详见 docs/SETUP.md）。")
-    else:
-        if focus in ("电脑热点", "局域网"):
-            from deck.wizard import channel_steps
-            print(f"「{focus}」连接步骤：")
-            for step in channel_steps(focus):
-                print(f"  {step}")
-            print()
-        print("连接方式速查（完整步骤见 docs/SETUP.md）：")
-        print("  ① 同一 Wi-Fi     → 手机打开「局域网」地址，或扫上方的「扫码直连」二维码")
-        print("  ② 打游戏时       → 手机连电脑「移动热点」→ 打开「电脑热点」地址")
-        print("  ③ 数据线直连     → 启动菜单选 [1]（或加 --usb 参数）；识别不到时选 [4] 一键修复驱动识别")
-        if any(ch["channel"] == "IPv6 直连" for ch in channels):
-            print("  ④ 人在外面       → 可选「IPv6 直连」地址（需在路由器放行；详见 SETUP.md）")
-        # 终端打印二维码（如果安装了 qrcode）
-        if lan_url:
-            print()
-            _print_qr_ascii(qr_url)
-            print("  ↑ 用手机相机扫描即可连接（已包含口令）")
-
-    # ---------- 系统托盘 ----------
+    # ---------- 系统托盘（无窗口模式的主要交互入口） ----------
     if tray_supported() and not args.no_tray:
         try:
             from deck.tray import TrayIcon
@@ -249,19 +218,25 @@ def main() -> None:
                 url=f"http://127.0.0.1:{port}",
                 icon_path=icon_path,
                 on_quit=lambda: os._exit(0),
+                copy_text=info.get("qr_url") or f"http://127.0.0.1:{port}",
             )
             tray.start()
         except Exception:  # noqa: BLE001 托盘失败不影响主流程
-            pass
+            logger.exception("托盘创建失败")
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
 
-    listen_sock, _ = _make_listen_socket(host, port)
+    try:
+        listen_sock, _ = _make_listen_socket(host, port)
+    except OSError as e:
+        _alert(f"{__app_name__} 启动失败", f"无法监听端口 {port}：{e}")
+        raise SystemExit(1)
     server_app.start_ptt_monitor()  # PTT 自动按键监控（enabled=false 时线程空转，无开销）
     config = uvicorn.Config(
         app,
         log_level="warning",
+        log_config=None,  # 无窗口 exe 的 stderr 为 None，禁用 uvicorn 默认终端日志
         ws_ping_interval=15.0,
         ws_ping_timeout=20.0,
     )

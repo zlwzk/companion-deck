@@ -375,3 +375,60 @@ def test_live_snapshot_carries_availability():
     srv = ServerApp({"auth": {"enabled": False}}, adapters_override=[StubAdapter])
     snap = srv._live_snapshot()
     assert snap["adapter_available"] is True
+
+
+# ---------- 连接中心 / 单实例探针 / USB 桥接 ----------
+
+def test_ping_no_auth(client):
+    r = client.get("/api/ping")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["app"] == "CompanionDeck"
+    assert "version" in body
+    assert "token" not in body  # 探针不泄露口令
+
+
+def test_connection_info(client):
+    r = client.get("/api/connection", headers=_auth())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["port"] == 8390
+    assert isinstance(body["channels"], list)
+    assert body["token"] == AUTH_TOKEN
+    assert body["adapter"] == "stub"
+    assert body["adapter_available"] is True
+    assert "usb" in body
+    assert "qr_url" in body
+    assert "local_url" in body
+
+
+def test_connection_requires_auth(client):
+    r = client.get("/api/connection")
+    assert r.status_code == 401
+
+
+def test_usb_bridge_without_adb(client, monkeypatch):
+    from deck import adb
+
+    monkeypatch.setattr(adb, "adb_path", lambda: None)
+    r = client.post("/api/usb-bridge", headers=_auth())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert body["attempted"] is True
+    assert "adb" in body["msg"]
+
+
+def test_usb_bridge_success_updates_channels(client, monkeypatch):
+    from deck import adb
+
+    monkeypatch.setattr(adb, "adb_path", lambda: "C:/fake/adb.exe")
+    monkeypatch.setattr(
+        adb, "reverse_with_retry",
+        lambda port, attempts=3, delay=1.5: (True, "已桥接 1 台设备"),
+    )
+    r = client.post("/api/usb-bridge", headers=_auth())
+    assert r.json()["ok"] is True
+    body = client.get("/api/connection", headers=_auth()).json()
+    assert any(c["channel"] == "USB 直连" for c in body["channels"])
+    assert body["recommended"] in ("USB 直连", "电脑热点")

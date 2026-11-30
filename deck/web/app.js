@@ -467,6 +467,15 @@
     return li;
   }
 
+  /* 目标软件离线引导卡：恢复在线自动消失（复用后端迟滞探测，不闪烁） */
+  function renderOffline() {
+    var card = $("offlineCard");
+    if (!card || !state) return;
+    var offline = state.adapter && !state.adapter_available;
+    card.classList.toggle("hidden", !offline);
+    if (offline) $("offlineName").textContent = state.adapter_display || state.adapter;
+  }
+
   function render() {
     renderAdapterSelect();
     renderTransport();
@@ -478,6 +487,7 @@
     renderTracks();
     renderQuickRows();
     renderConn();
+    renderOffline();
     $("verTag").textContent = state.version ? "v" + state.version : "";
     renderPttDot();
     $("btnQr").classList.toggle("hidden", !uiPref("show_qr_button", true));
@@ -505,6 +515,7 @@
     renderVolumeLight();
     renderMeter();
     renderSounds();
+    renderOffline();
   }
 
   function renderVolumeLight() {
@@ -526,10 +537,19 @@
     bar.style.width = pct + "%";
   }
 
+  var connAutoShown = false;
+
   function refresh(silent) {
     return api("/api/state").then(function (s) {
       state = s;
       render();
+      // 电脑本机首次打开：自动弹出连接中心（扫码页），手机端不打扰
+      if (!connAutoShown && !loadJSON("cd_conn_seen", false) &&
+          /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname)) {
+        connAutoShown = true;
+        saveJSON("cd_conn_seen", true);
+        openQr();
+      }
       return loadTracks();
     }).catch(function (e) {
       if (e.message !== "unauthorized" && !silent) showError(e);
@@ -640,10 +660,25 @@
 
     bindProgressSeek();
 
-    // QR 弹窗
+    // 连接中心弹窗
     $("btnQr").addEventListener("click", openQr);
     $("btnQrClose").addEventListener("click", function () { $("qrModal").classList.add("hidden"); });
     $("btnQrCopy").addEventListener("click", function () { copyText(qrUrl()).catch(showError); });
+    $("btnConnCopyToken").addEventListener("click", function () {
+      var t = connInfo && connInfo.token;
+      if (t) copyText(t).catch(showError);
+    });
+    $("btnUsbRetry").addEventListener("click", function () {
+      $("usbStatus").textContent = "正在重试…";
+      api("/api/usb-bridge", { method: "POST" }).then(function (usb) {
+        if (connInfo) connInfo.usb = usb;
+        renderUsbStatus();
+        if (usb.ok) {
+          toast("USB 直连已就绪");
+          api("/api/connection").then(function (info) { connInfo = info; renderConnChannels(); }).catch(function () {});
+        }
+      }).catch(function (e) { $("usbStatus").textContent = "重试失败：" + e.message; });
+    });
 
     // 设置弹窗
     $("btnSettings").addEventListener("click", openSettings);
@@ -660,9 +695,6 @@
       api("/api/ptt/test", { method: "POST" }).then(function (r) {
         msg.textContent = "已按下并松开「" + r.key + "」，请确认游戏内语音是否被激活";
       }).catch(function (e) { msg.textContent = "试按失败：" + e.message; });
-    });
-    $("btnCopyToken").addEventListener("click", function () {
-      if (state && state.token) copyText(state.token).catch(showError);
     });
   }
 
@@ -696,11 +728,7 @@
   function openSettings() {
     $("setModal").classList.remove("hidden");
     $("pttTestMsg").textContent = "";
-    if (state) {
-      $("setServerUrl").textContent = state.server_url || location.origin;
-      $("setToken").textContent = state.token || "（已关闭口令）";
-      renderAudioDevices();
-    }
+    if (state) renderAudioDevices();
     api("/api/ptt").then(function (p) {
       $("pttEnabled").checked = !!p.enabled;
       $("pttKey").value = p.key || "V";
@@ -748,33 +776,94 @@
     }).catch(function () { tracks = []; });
   }
 
-  /* ---------- 二维码扫码连接 ---------- */
+  /* ---------- 连接中心（扫码 + 通道地址 + USB 直连 + 口令） ---------- */
+  var connInfo = null;
+
   function qrUrl() {
+    if (connInfo && connInfo.qr_url) return connInfo.qr_url;
     var base = location.origin + location.pathname;
     return token ? base + "?token=" + encodeURIComponent(token) : base;
+  }
+
+  function renderConnChannels() {
+    var wrap = $("connChannels");
+    wrap.innerHTML = "";
+    var channels = (connInfo && connInfo.channels) || [];
+    if (!channels.length) {
+      var hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = "未检测到局域网/热点地址，请检查电脑网络连接。";
+      wrap.appendChild(hint);
+      return;
+    }
+    channels.forEach(function (ch) {
+      var row = document.createElement("div");
+      row.className = "conn-channel";
+      var head = document.createElement("div");
+      head.className = "conn-ch-head";
+      var name = document.createElement("span");
+      name.className = "conn-ch-name";
+      name.textContent = ch.channel + (connInfo.recommended === ch.channel ? " ★推荐" : "");
+      var copy = document.createElement("button");
+      copy.className = "chip";
+      copy.textContent = "复制";
+      copy.addEventListener("click", function () {
+        var u = ch.url + (token ? "?token=" + encodeURIComponent(token) : "");
+        copyText(u).catch(showError);
+      });
+      head.appendChild(name);
+      head.appendChild(copy);
+      var url = document.createElement("div");
+      url.className = "conn-ch-url";
+      url.textContent = ch.url;
+      var hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = ch.hint || "";
+      row.appendChild(head);
+      row.appendChild(url);
+      row.appendChild(hint);
+      wrap.appendChild(row);
+    });
+  }
+
+  function renderUsbStatus() {
+    var el = $("usbStatus");
+    var usb = (connInfo && connInfo.usb) || {};
+    if (!usb.attempted) { el.textContent = "检测中…"; return; }
+    el.textContent = (usb.ok ? "✔ " : "✘ ") + (usb.msg || "");
+    el.className = "set-info" + (usb.ok ? " usb-ok" : "");
   }
 
   function openQr() {
     var modal = $("qrModal");
     var wrap = $("qrWrap");
     var addr = $("qrAddr");
-    var url = qrUrl();
     wrap.innerHTML = "正在生成…";
     addr.textContent = "";
     modal.classList.remove("hidden");
-    var img = new Image();
-    img.src = "/api/qr?url=" + encodeURIComponent(url);
-    img.alt = "扫码连接二维码";
-    img.style.maxWidth = "100%";
-    img.onload = function () { wrap.innerHTML = ""; wrap.appendChild(img); };
-    img.onerror = function () {
-      wrap.innerHTML = '<p style="color:#0b0e13;font-size:13px;">二维码库未安装，请手动复制地址：</p>';
-      var code = document.createElement("div");
-      code.textContent = url;
-      code.style.cssText = "color:#0b0e13;word-break:break-all;font-size:12px;margin-top:8px;";
-      wrap.appendChild(code);
-    };
-    addr.textContent = "地址：" + url;
+    api("/api/connection").then(function (info) {
+      connInfo = info;
+      renderConnChannels();
+      renderUsbStatus();
+      $("connToken").textContent = info.token || "（已关闭口令）";
+      var url = qrUrl();
+      var img = new Image();
+      img.src = "/api/qr?url=" + encodeURIComponent(url);
+      img.alt = "扫码连接二维码";
+      img.style.maxWidth = "100%";
+      img.onload = function () { wrap.innerHTML = ""; wrap.appendChild(img); };
+      img.onerror = function () {
+        wrap.innerHTML = '<p style="color:#0b0e13;font-size:13px;">二维码库未安装，请手动复制地址：</p>';
+        var code = document.createElement("div");
+        code.textContent = url;
+        code.style.cssText = "color:#0b0e13;word-break:break-all;font-size:12px;margin-top:8px;";
+        wrap.appendChild(code);
+      };
+      addr.textContent = "扫码地址：" + url;
+    }).catch(function (e) {
+      wrap.innerHTML = "";
+      addr.textContent = "连接信息获取失败：" + e.message;
+    });
   }
 
   /* ---------- WebSocket：自动重连 + 断线兜底轮询 ---------- */

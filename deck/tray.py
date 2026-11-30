@@ -45,6 +45,7 @@ CS_CLASSNAME = "CompanionDeckTray"
 
 IDM_OPEN = 1001
 IDM_QUIT = 1002
+IDM_COPY = 1003
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -153,18 +154,52 @@ def is_supported() -> bool:
 _WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 
+def _copy_to_clipboard(text: str) -> bool:
+    """把文本写入系统剪贴板（ctypes，零第三方依赖）。"""
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    try:
+        _user32.OpenClipboard.argtypes = [wt.HWND]
+        _user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+        _user32.SetClipboardData.restype = wt.HANDLE
+        _kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+        _kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        _kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        _kernel32.GlobalLock.restype = ctypes.c_void_p
+        _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        if not _user32.OpenClipboard(None):
+            return False
+        try:
+            _user32.EmptyClipboard()
+            data = text.encode("utf-16-le") + b"\x00\x00"
+            handle = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not handle:
+                return False
+            ptr = _kernel32.GlobalLock(handle)
+            ctypes.memmove(ptr, data, len(data))
+            _kernel32.GlobalUnlock(handle)
+            return bool(_user32.SetClipboardData(CF_UNICODETEXT, handle))
+        finally:
+            _user32.CloseClipboard()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class TrayIcon:
     """系统托盘图标。需在 Windows 上调用，否则不工作。"""
 
     def __init__(self, title: str = "CompanionDeck", url: str = "",
-                 icon_path: Optional[str] = None, on_quit: Optional[Callable] = None) -> None:
+                 icon_path: Optional[str] = None, on_quit: Optional[Callable] = None,
+                 copy_text: str = "") -> None:
         self.title = title
         self.url = url
         self.icon_path = icon_path
         self.on_quit = on_quit
+        self.copy_text = copy_text
         self._hwnd: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
+        self._pending_bubble: Optional[tuple[str, str]] = None
         self._proc = _WNDPROC(self._wnd_proc)
 
     def start(self) -> None:
@@ -212,6 +247,11 @@ class TrayIcon:
         tip = (self.title or "CompanionDeck")[:127]
         nid.szTip = tip
         _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        # 启动前排队的气泡（如端口冲突提示）在托盘就绪后补发
+        if self._pending_bubble:
+            title, msg = self._pending_bubble
+            self._pending_bubble = None
+            self._show_bubble(hwnd, title, msg)
         # 消息循环
         msg = MSG()
         while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -225,6 +265,24 @@ class TrayIcon:
                 self.on_quit()
             except Exception:  # noqa: BLE001
                 pass
+
+    def bubble(self, title: str, msg: str) -> None:
+        """托盘气泡通知；托盘尚未就绪时排队，就绪后补发。"""
+        if self._hwnd:
+            self._show_bubble(self._hwnd, title, msg)
+        else:
+            self._pending_bubble = (title, msg)
+
+    def _show_bubble(self, hwnd, title: str, msg: str) -> None:
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_INFO
+        nid.szInfo = (msg or "")[:255]
+        nid.szInfoTitle = (title or "")[:63]
+        nid.dwInfoFlags = 0x01  # NIIF_INFO
+        _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def _load_icon(self, hinst) -> int:
         if self.icon_path and Path(self.icon_path).exists():
@@ -259,6 +317,10 @@ class TrayIcon:
             if menu_id == IDM_OPEN:
                 self._open_browser()
                 return 0
+            if menu_id == IDM_COPY:
+                if self.copy_text and _copy_to_clipboard(self.copy_text):
+                    self._show_bubble(hwnd, "已复制", "手机地址（含口令）已复制到剪贴板")
+                return 0
             if menu_id == IDM_QUIT:
                 _user32.PostQuitMessage(0)
                 return 0
@@ -277,6 +339,8 @@ class TrayIcon:
     def _show_menu(self, hwnd) -> None:
         menu = _user32.CreatePopupMenu()
         _user32.AppendMenuW(menu, 0, IDM_OPEN, "打开网页控制台")
+        if self.copy_text:
+            _user32.AppendMenuW(menu, 0, IDM_COPY, "复制手机地址（含口令）")
         _user32.AppendMenuW(menu, 0, IDM_QUIT, "退出")
         pos = POINT()
         _user32.GetCursorPos(ctypes.byref(pos))

@@ -303,3 +303,17 @@ body {
 /* 弹窗在小屏可滚动 */
 .modal-box { max-height: 86vh; overflow-y: auto; }
 .set-input { margin-bottom: 0; }
+
+/* 目标离线引导卡 */
+.offline-card { border-color: var(--warn); background: rgba(251, 191, 36, 0.08); }
+.offline-title { font-size: 15px; font-weight: 700; color: var(--warn); margin-bottom: 4px; }
+
+/* 连接中心：通道列表 */
+.conn-channels { text-align: left; margin: 12px 0; }
+.conn-channel { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.conn-channel:last-child { border-bottom: none; }
+.conn-ch-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.conn-ch-name { font-size: 13px; font-weight: 600; color: var(--text); }
+.conn-ch-url { font-size: 12px; color: var(--accent); word-break: break-all; margin-top: 2px; }
+.usb-ok { color: var(--ok); }
+#usbStatus { font-size: 12px; line-height: 1.4; }

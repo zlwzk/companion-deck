@@ -106,6 +106,8 @@ class ServerApp:
         # PTT 自动按键：播放时自动按下游戏语音键
         self.ptt = PttController(lambda: self.cfg.get("ptt") or {})
         self._ptt_monitor_started = False
+        # USB 直连（adb reverse）桥接状态：由启动后台线程或网页「重试」更新
+        self.usb_status: dict = {"ok": False, "msg": "未尝试", "attempted": False}
         # 适配器在线状态迟滞：连续多次探测失败才判离线，单次成功即恢复在线，
         # 避免管道偶发超时/残留响应导致前端在「在线↔离线」之间反复横跳。
         self._avail_state: dict[str, dict] = {}
@@ -636,6 +638,33 @@ class ServerApp:
         def api_tray_supported() -> dict:
             return {"supported": tray_supported()}
 
+        @app.get("/api/ping")
+        def api_ping() -> dict:
+            """无鉴权存活探针：单实例检测用（不泄露口令与状态）。"""
+            return {"app": "CompanionDeck", "version": __version__}
+
+        @app.get("/api/connection")
+        def api_connection(_=Depends(auth)) -> dict:
+            """连接中心数据：通道地址、扫码 URL、口令、USB 与目标软件状态。"""
+            return self._connection_info()
+
+        @app.post("/api/usb-bridge")
+        def api_usb_bridge(_=Depends(auth)) -> dict:
+            """网页一键重试 USB 直连（adb reverse，后台自动检测失败时手动补救）。"""
+            from deck import adb
+
+            if not adb.adb_path():
+                self.usb_status = {
+                    "ok": False,
+                    "msg": "未找到 adb：请安装 Android platform-tools（或把 adb.exe 加入 PATH）后重试",
+                    "attempted": True,
+                }
+                return dict(self.usb_status)
+            port = int((self.cfg.get("server") or {}).get("port") or 8390)
+            ok, msg = adb.reverse_with_retry(port, attempts=2, delay=1.0)
+            self.usb_status = {"ok": ok, "msg": msg, "attempted": True}
+            return dict(self.usb_status)
+
         @app.get("/api/version")
         def api_version(_=Depends(auth)) -> dict:
             """当前版本 + GitHub 最新 Release 检查（带缓存，失败静默降级）。"""
@@ -713,6 +742,48 @@ class ServerApp:
                 pass
             except Exception:  # noqa: BLE001
                 logger.warning("WebSocket 连接异常结束", exc_info=True)
+
+    def _connection_info(self) -> dict:
+        """聚合连接中心所需信息（启动横幅的网页版）。"""
+        port = int((self.cfg.get("server") or {}).get("port") or 8390)
+        channels: list[dict] = []
+        try:
+            from deck.lan import urls_by_channel
+
+            channels = urls_by_channel(port)
+        except Exception:  # noqa: BLE001
+            channels = []
+        if self.usb_status.get("ok"):
+            channels.insert(
+                0,
+                {
+                    "channel": "USB 直连",
+                    "url": f"http://127.0.0.1:{port}",
+                    "hint": "手机浏览器直接打开（流量走数据线）",
+                },
+            )
+        # 推荐通道：直连链路（热点/USB）优先，其次局域网，最后 IPv6
+        order = {"电脑热点": 0, "USB 直连": 1, "USB 共享": 2, "局域网": 3, "IPv6 直连": 4}
+        channels.sort(key=lambda c: order.get(c.get("channel"), 9))
+        token = self._get_token()
+        recommended = channels[0] if channels else None
+        qr_url = None
+        if recommended:
+            qr_url = recommended["url"] + (f"?token={token}" if token else "")
+        active = self.registry.active
+        return {
+            "version": __version__,
+            "port": port,
+            "local_url": f"http://127.0.0.1:{port}",
+            "channels": channels,
+            "recommended": recommended["channel"] if recommended else None,
+            "qr_url": qr_url,
+            "token": token,
+            "usb": dict(self.usb_status),
+            "adapter": active.name if active else None,
+            "adapter_display": active.display_name if active else None,
+            "adapter_available": self._available(active) if active else False,
+        }
 
     def _lan_url(self) -> Optional[str]:
         """返回首选局域网访问 URL（端口取配置）。
